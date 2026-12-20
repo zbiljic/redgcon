@@ -2,7 +2,10 @@ package resp
 
 import (
 	"math"
+	"math/bits"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // Protocol is a RESP version. A connection starts in [RESP2] and switches to
@@ -64,11 +67,22 @@ func (w *Writer) SetProtocol(p Protocol) {
 	w.proto = p
 }
 
+// reserve extends the buffer by n bytes and returns them for the caller to
+// fill. It is the only place a Writer allocates.
+func (w *Writer) reserve(n int) []byte {
+	l := len(w.b)
+	if cap(w.b)-l < n {
+		w.b = slices.Grow(w.b, n) //noalloc:exempt growth: the buffer grows to fit the largest batch of replies, then is reused
+	}
+	w.b = w.b[:l+n]
+	return w.b[l:]
+}
+
 // WriteRaw appends b unchanged. b must be one or more whole RESP values.
 //
 //noalloc:root
 func (w *Writer) WriteRaw(b []byte) {
-	w.b = append(w.b, b...)
+	copy(w.reserve(len(b)), b)
 }
 
 // WriteString writes a simple string, such as "+OK\r\n". A simple string
@@ -77,7 +91,7 @@ func (w *Writer) WriteRaw(b []byte) {
 //
 //noalloc:root
 func (w *Writer) WriteString(s string) {
-	w.b = appendSimple(w.b, '+', s)
+	w.writeSimple('+', s)
 }
 
 // WriteError writes an error. msg starts with an error code, as in
@@ -86,7 +100,37 @@ func (w *Writer) WriteString(s string) {
 //
 //noalloc:root
 func (w *Writer) WriteError(msg string) {
-	w.b = appendSimple(w.b, '-', msg)
+	w.writeSimple('-', msg)
+}
+
+// writeSimple writes the type byte c and s as a line, with any "\r" or "\n"
+// in s written as a space.
+func (w *Writer) writeSimple(c byte, s string) {
+	b := w.reserve(len(s) + 3)
+	b[0] = c
+	line := b[1 : len(b)-2]
+	if len(s) <= 16 {
+		// Copying byte by byte beats calling memmove for short strings,
+		// such as "OK".
+		for i := range line {
+			c := s[i]
+			if c == '\r' || c == '\n' {
+				c = ' '
+			}
+			line[i] = c
+		}
+	} else {
+		copy(line, s)
+		if strings.IndexByte(s, '\r') >= 0 || strings.IndexByte(s, '\n') >= 0 {
+			for i, c := range line {
+				if c == '\r' || c == '\n' {
+					line[i] = ' '
+				}
+			}
+		}
+	}
+	b[len(b)-2] = '\r'
+	b[len(b)-1] = '\n'
 }
 
 // WriteInt writes an integer.
@@ -100,7 +144,37 @@ func (w *Writer) WriteInt(n int) {
 //
 //noalloc:root
 func (w *Writer) WriteInt64(n int64) {
-	w.b = appendInt(w.b, n)
+	// As uint64, a negative n is huge, so this takes only 0 to 9.
+	if uint64(n) < 10 {
+		b := w.reserve(4)
+		b[0], b[1], b[2], b[3] = ':', byte('0'+n), '\r', '\n'
+		return
+	}
+	if n < 0 {
+		// Negating as uint64 also works for math.MinInt64, whose magnitude
+		// doesn't fit in an int64.
+		w.writeDecimal(':', true, -uint64(n))
+		return
+	}
+	w.writeDecimal(':', false, uint64(n))
+}
+
+// writeDecimal writes the type byte c, a minus sign if neg, u in decimal and
+// "\r\n".
+func (w *Writer) writeDecimal(c byte, neg bool, u uint64) {
+	sign := 0
+	if neg {
+		sign = 1
+	}
+	d := decimalLen(u)
+	b := w.reserve(1 + sign + d + 2)
+	b[0] = c
+	if sign == 1 {
+		b[1] = '-'
+	}
+	putDecimal(b[1+sign:1+sign+d], u)
+	b[len(b)-2] = '\r'
+	b[len(b)-1] = '\n'
 }
 
 // WriteUint64 writes an integer. A value above [math.MaxInt64] is out of
@@ -113,27 +187,60 @@ func (w *Writer) WriteUint64(n uint64) {
 		w.WriteInt64(int64(n))
 		return
 	}
-	var tmp [20]byte
-	digits := strconv.AppendUint(tmp[:0], n, 10)
+	d := decimalLen(n)
 	if w.proto == RESP3 {
-		w.b = appendLine(w.b, '(', digits)
+		b := w.reserve(1 + d + 2)
+		b[0] = '('
+		putDecimal(b[1:1+d], n)
+		b[len(b)-2] = '\r'
+		b[len(b)-1] = '\n'
 		return
 	}
-	w.b = appendBulk(w.b, digits)
+	var tmp [20]byte
+	putDecimal(tmp[:d], n)
+	w.WriteBulk(tmp[:d])
 }
 
-// WriteBulk writes a bulk string.
+// writeHeader writes the type byte c, the count n and "\r\n". n is unsigned
+// so that a RESP2 map can double any int count.
+func (w *Writer) writeHeader(c byte, n uint64) {
+	if n < 10 {
+		b := w.reserve(4)
+		b[0], b[1], b[2], b[3] = c, byte('0'+n), '\r', '\n'
+		return
+	}
+	w.writeDecimal(c, false, n)
+}
+
+// WriteBulk writes a bulk string. v may lie in the spare capacity of the
+// buffer the Writer appends to.
 //
 //noalloc:root
 func (w *Writer) WriteBulk(v []byte) {
-	w.b = appendBulk(w.b, v)
+	n := len(v)
+	d := decimalLen(uint64(n))
+	b := w.reserve(1 + d + 2 + n + 2)
+	// Copy v before writing the header: v may lie in the spare capacity
+	// the header now covers.
+	copy(b[3+d:], v)
+	b[0] = '$'
+	putDecimal(b[1:1+d], uint64(n))
+	b[1+d], b[2+d] = '\r', '\n'
+	b[len(b)-2], b[len(b)-1] = '\r', '\n'
 }
 
 // WriteBulkString writes a bulk string.
 //
 //noalloc:root
 func (w *Writer) WriteBulkString(s string) {
-	w.b = appendBulkString(w.b, s)
+	n := len(s)
+	d := decimalLen(uint64(n))
+	b := w.reserve(1 + d + 2 + n + 2)
+	b[0] = '$'
+	putDecimal(b[1:1+d], uint64(n))
+	b[1+d], b[2+d] = '\r', '\n'
+	copy(b[3+d:], s)
+	b[len(b)-2], b[len(b)-1] = '\r', '\n'
 }
 
 // WriteNull writes the null that stands for a missing value, such as GET on
@@ -143,10 +250,10 @@ func (w *Writer) WriteBulkString(s string) {
 //noalloc:root
 func (w *Writer) WriteNull() {
 	if w.proto == RESP3 {
-		w.b = append(w.b, "_\r\n"...)
+		copy(w.reserve(3), "_\r\n")
 		return
 	}
-	w.b = append(w.b, "$-1\r\n"...)
+	copy(w.reserve(5), "$-1\r\n")
 }
 
 // WriteNullArray writes the null that stands for a missing array, such as
@@ -155,10 +262,10 @@ func (w *Writer) WriteNull() {
 //noalloc:root
 func (w *Writer) WriteNullArray() {
 	if w.proto == RESP3 {
-		w.b = append(w.b, "_\r\n"...)
+		copy(w.reserve(3), "_\r\n")
 		return
 	}
-	w.b = append(w.b, "*-1\r\n"...)
+	copy(w.reserve(5), "*-1\r\n")
 }
 
 // WriteArray writes the header of an array of n values. A negative n writes
@@ -170,7 +277,7 @@ func (w *Writer) WriteArray(n int) {
 		w.WriteNullArray()
 		return
 	}
-	w.b = appendHeader(w.b, '*', n)
+	w.writeHeader('*', uint64(n))
 }
 
 // WriteMap writes the header of a map of n key-value pairs, followed by n
@@ -183,9 +290,9 @@ func (w *Writer) WriteMap(n int) {
 	case n < 0:
 		w.WriteNullArray()
 	case w.proto == RESP3:
-		w.b = appendHeader(w.b, '%', n)
+		w.writeHeader('%', uint64(n))
 	default:
-		w.b = appendHeader(w.b, '*', 2*n)
+		w.writeHeader('*', 2*uint64(n))
 	}
 }
 
@@ -213,9 +320,9 @@ func (w *Writer) writeAggregate(c byte, n int) {
 	case n < 0:
 		w.WriteNullArray()
 	case w.proto == RESP3:
-		w.b = appendHeader(w.b, c, n)
+		w.writeHeader(c, uint64(n))
 	default:
-		w.b = appendHeader(w.b, '*', n)
+		w.writeHeader('*', uint64(n))
 	}
 }
 
@@ -228,27 +335,48 @@ func (w *Writer) writeAggregate(c byte, n int) {
 //noalloc:root
 func (w *Writer) WriteDouble(f float64) {
 	var tmp [32]byte
-	digits := appendDouble(tmp[:0], f)
+	digits := formatDouble(&tmp, f)
 	if w.proto == RESP3 {
-		w.b = appendLine(w.b, ',', digits)
+		b := w.reserve(1 + len(digits) + 2)
+		b[0] = ','
+		copy(b[1:], digits)
+		b[len(b)-2] = '\r'
+		b[len(b)-1] = '\n'
 		return
 	}
-	w.b = appendBulk(w.b, digits)
+	w.WriteBulk(digits)
 }
 
-// appendDouble appends f the way [Writer.WriteDouble] writes it.
-func appendDouble(b []byte, f float64) []byte {
-	switch abs := math.Abs(f); {
+// formatDouble formats f the way [Writer.WriteDouble] writes it, in tmp.
+func formatDouble(tmp *[32]byte, f float64) []byte {
+	abs := math.Abs(f)
+	switch {
 	case math.IsNaN(f):
-		return append(b, "nan"...)
-	case math.IsInf(f, 1):
-		return append(b, "inf"...)
-	case math.IsInf(f, -1):
-		return append(b, "-inf"...)
-	case abs == 0 || abs >= 1e-6 && abs < 1e21:
-		return strconv.AppendFloat(b, f, 'f', -1, 64)
+		return append(tmp[:0], "nan"...)
+	// Only the infinities exceed MaxFloat64; NaN is handled above.
+	case abs > math.MaxFloat64 && f > 0:
+		return append(tmp[:0], "inf"...)
+	case abs > math.MaxFloat64:
+		return append(tmp[:0], "-inf"...)
+	case abs < 1<<53 && f == math.Trunc(f):
+		// An integer: what strconv writes for it, without its work. Below
+		// 2^53 every integer is exact and fits in an int64, and strconv
+		// writes it with no decimal point.
+		i := int64(f)
+		u, sign := uint64(i), 0
+		// -0 converts to i == 0: check the sign bit to write "-0", as
+		// strconv does.
+		if f < 0 || f == 0 && math.Signbit(f) {
+			u, sign = uint64(-i), 1
+			tmp[0] = '-'
+		}
+		d := decimalLen(u)
+		putDecimal(tmp[sign:sign+d], u)
+		return tmp[:sign+d]
+	case abs >= 1e-6 && abs < 1e21:
+		return strconv.AppendFloat(tmp[:0], f, 'f', -1, 64) //noalloc:exempt measured: 32 bytes hold any float64, which TestWriterNoAllocs checks
 	}
-	return strconv.AppendFloat(b, f, 'e', -1, 64)
+	return strconv.AppendFloat(tmp[:0], f, 'e', -1, 64) //noalloc:exempt measured: 32 bytes hold any float64, which TestWriterNoAllocs checks
 }
 
 // WriteBool writes a boolean: "#t" or "#f" in RESP3, and the integer 1 or 0
@@ -256,15 +384,17 @@ func appendDouble(b []byte, f float64) []byte {
 //
 //noalloc:root
 func (w *Writer) WriteBool(v bool) {
+	b := w.reserve(4)
+	b[2], b[3] = '\r', '\n'
 	switch {
 	case w.proto == RESP3 && v:
-		w.b = append(w.b, "#t\r\n"...)
+		b[0], b[1] = '#', 't'
 	case w.proto == RESP3:
-		w.b = append(w.b, "#f\r\n"...)
+		b[0], b[1] = '#', 'f'
 	case v:
-		w.b = append(w.b, ":1\r\n"...)
+		b[0], b[1] = ':', '1'
 	default:
-		w.b = append(w.b, ":0\r\n"...)
+		b[0], b[1] = ':', '0'
 	}
 }
 
@@ -276,84 +406,96 @@ func (w *Writer) WriteBool(v bool) {
 //noalloc:root
 func (w *Writer) WriteBigNumber(s string) {
 	if w.proto == RESP3 {
-		w.b = appendSimple(w.b, '(', s)
+		w.writeSimple('(', s)
 		return
 	}
-	w.b = appendBulkString(w.b, s)
+	w.WriteBulkString(s)
 }
 
 // WriteVerbatim writes text with its format, such as the output of INFO: a
 // verbatim string in RESP3 and a bulk string of text alone in RESP2. format
 // is three bytes: "txt" for plain text or "mkd" for Markdown. Any other
-// length is written as "txt".
+// length is written as "txt". text may lie in the spare capacity of the
+// buffer the Writer appends to.
 //
 //noalloc:root
 func (w *Writer) WriteVerbatim(format string, text []byte) {
 	if w.proto != RESP3 {
-		w.b = appendBulk(w.b, text)
+		w.WriteBulk(text)
 		return
 	}
 	if len(format) != 3 {
 		format = "txt"
 	}
-	w.b = appendVerbatim(w.b, format, text)
+	// The layout is "=<n>\r\n<format>:<text>\r\n", where n counts the
+	// three bytes of format, the colon and text. text starts 1+d+6 bytes in.
+	n := len(text) + 4
+	d := decimalLen(uint64(n))
+	b := w.reserve(1 + d + 2 + n + 2)
+	// Copy text first: it may lie in the spare capacity the framing covers,
+	// as in WriteBulk.
+	copy(b[1+d+6:], text)
+	b[0] = '='
+	putDecimal(b[1:1+d], uint64(n))
+	b = b[1+d:]
+	b[0], b[1] = '\r', '\n'
+	copy(b[2:], format)
+	b[5] = ':'
+	b[len(b)-2] = '\r'
+	b[len(b)-1] = '\n'
 }
 
-// appendHeader appends the type byte c, the count n and "\r\n".
-func appendHeader(b []byte, c byte, n int) []byte {
-	b = append(b, c)
-	b = strconv.AppendInt(b, int64(n), 10)
-	return append(b, '\r', '\n')
-}
-
-// appendInt appends n as an integer.
-func appendInt(b []byte, n int64) []byte {
-	b = append(b, ':')
-	b = strconv.AppendInt(b, n, 10)
-	return append(b, '\r', '\n')
-}
-
-// appendLine appends the type byte c, v and "\r\n". v must not hold "\r" or
-// "\n".
-func appendLine(b []byte, c byte, v []byte) []byte {
-	b = append(b, c)
-	b = append(b, v...)
-	return append(b, '\r', '\n')
-}
-
-// appendVerbatim appends text as a verbatim string of the three-byte format.
-func appendVerbatim(b []byte, format string, text []byte) []byte {
-	b = appendHeader(b, '=', len(text)+4)
-	b = append(b, format...)
-	b = append(b, ':')
-	b = append(b, text...)
-	return append(b, '\r', '\n')
-}
-
-// appendBulk appends v as a bulk string.
-func appendBulk(b, v []byte) []byte {
-	b = appendHeader(b, '$', len(v))
-	b = append(b, v...)
-	return append(b, '\r', '\n')
-}
-
-// appendBulkString appends s as a bulk string.
-func appendBulkString(b []byte, s string) []byte {
-	b = appendHeader(b, '$', len(s))
-	b = append(b, s...)
-	return append(b, '\r', '\n')
-}
-
-// appendSimple appends the type byte c and s as a line, with any "\r" or
-// "\n" in s written as a space.
-func appendSimple(b []byte, c byte, s string) []byte {
-	b = append(b, c)
-	start := len(b)
-	b = append(b, s...)
-	for i := start; i < len(b); i++ {
-		if b[i] == '\r' || b[i] == '\n' {
-			b[i] = ' '
-		}
+// decimalLen returns the number of decimal digits in u.
+func decimalLen(u uint64) int {
+	if u < 10 {
+		return 1
 	}
-	return append(b, '\r', '\n')
+	// bits.Len64(u) * log10(2), which is at most one short: 1233/4096
+	// approximates log10(2) = 0.30103. Comparing u with pow10[d] adds the
+	// digit it misses.
+	d := (bits.Len64(u) * 1233) >> 12
+	if u >= pow10[d] {
+		d++
+	}
+	return d
 }
+
+// pow10[i] is 10^i. decimalLen indexes it with up to 64*1233>>12 = 19, so
+// it must reach 1e19, the largest power of ten in a uint64.
+var pow10 = [...]uint64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+}
+
+// putDecimal writes u in decimal to b, which is exactly decimalLen(u) long.
+func putDecimal(b []byte, u uint64) {
+	i := len(b)
+	for u >= 100 {
+		q := u / 100
+		// u - q*100 is u % 100 without a second division. Doubled, it is
+		// the index of its pair in digitPairs.
+		r := (u - q*100) * 2
+		u = q
+		i -= 2
+		b[i], b[i+1] = digitPairs[r], digitPairs[r+1]
+	}
+	if u >= 10 {
+		b[i-2], b[i-1] = digitPairs[u*2], digitPairs[u*2+1]
+		return
+	}
+	b[i-1] = byte('0' + u)
+}
+
+// digitPairs holds the two ASCII digits of every number from 00 to 99: those
+// of n are digitPairs[2*n] and digitPairs[2*n+1]. With it, putDecimal writes
+// two digits per division.
+const digitPairs = "00010203040506070809" +
+	"10111213141516171819" +
+	"20212223242526272829" +
+	"30313233343536373839" +
+	"40414243444546474849" +
+	"50515253545556575859" +
+	"60616263646566676869" +
+	"70717273747576777879" +
+	"80818283848586878889" +
+	"90919293949596979899"
