@@ -247,7 +247,7 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 		if b[end] != '\r' || b[end+1] != '\n' {
 			return nil, 0, ErrInvalidBulkEnd
 		}
-		args = append(args, b[j:end:end])
+		args = push(args, b[j:end:end])
 		i = end + 2
 	}
 	p.args = args
@@ -352,7 +352,7 @@ func (p *Parser) splitInline(line []byte) ([][]byte, error) {
 				return nil, ErrUnbalancedQuotes
 			}
 		}
-		args = append(args, line[start:end:end])
+		args = push(args, line[start:end:end])
 	}
 	p.args = args
 	return args, nil
@@ -436,3 +436,15 @@ func unescape(c byte) byte {
 	return c
 }
 
+// push appends arg to args, growing args only when it is full. The parser
+// keeps the grown slice, so it stops growing once it has held the most
+// arguments a request has had.
+func push(args [][]byte, arg []byte) [][]byte {
+	n := len(args)
+	if n == cap(args) {
+		args = slices.Grow(args, 1) //noalloc:exempt growth: the argument slice grows to the largest request, then is reused
+	}
+	args = args[:n+1]
+	args[n] = arg
+	return args
+}

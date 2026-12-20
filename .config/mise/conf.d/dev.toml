@@ -22,6 +22,10 @@ depends = ["go:lint"]
 description = "Run linters and apply automatic fixes"
 depends = ["go:lint:fix"]
 
+[tasks.noalloc]
+description = "Check the hot path for heap allocations"
+depends = ["go:noalloc"]
+
 [tasks.test]
 description = "Run tests"
 depends = ["go:test"]
@@ -37,6 +41,7 @@ run = [
   { task = "tidy:check" },
   { task = "fmt:check" },
   { task = "lint" },
+  { task = "noalloc" },
   { task = "test" },
   { task = "compile" },
 ]
