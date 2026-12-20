@@ -1,0 +1,539 @@
+package resp
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// equalCmds reports whether two lists of commands are the same, argument
+// by argument.
+func equalCmds(a, b [][]string) bool {
+	return slices.EqualFunc(a, b, slices.Equal[[]string])
+}
+
+// parseAll parses every whole request in b and returns their arguments as
+// strings, the bytes left over, and the first error.
+func parseAll(p *Parser, b []byte) (cmds [][]string, rest []byte, err error) {
+	for {
+		args, n, err := p.Next(b)
+		if n < 0 || n > len(b) {
+			panic(fmt.Sprintf("Next consumed %d of %d bytes", n, len(b)))
+		}
+		b = b[n:]
+		if err != nil || len(args) == 0 {
+			return cmds, b, err
+		}
+		cmd := make([]string, len(args))
+		for i, a := range args {
+			cmd[i] = string(a)
+		}
+		cmds = append(cmds, cmd)
+	}
+}
+
+func TestParserNext(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want [][]string
+		rest string
+	}{
+		{"empty", "", nil, ""},
+		{"array", "*1\r\n$4\r\nPING\r\n", [][]string{{"PING"}}, ""},
+		{"array args", "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n", [][]string{{"SET", "k", "hello"}}, ""},
+		{"empty bulk", "*2\r\n$4\r\nECHO\r\n$0\r\n\r\n", [][]string{{"ECHO", ""}}, ""},
+		{"binary bulk", "*2\r\n$4\r\nECHO\r\n$4\r\na\r\nb\r\n", [][]string{{"ECHO", "a\r\nb"}}, ""},
+		{"pipeline", "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\nPING\r\n", [][]string{{"PING"}, {"PING"}, {"PING"}}, ""},
+		{"zero count skipped", "*0\r\n*1\r\n$4\r\nPING\r\n", [][]string{{"PING"}}, ""},
+		{"negative count skipped", "*-1\r\n*1\r\n$4\r\nPING\r\n", [][]string{{"PING"}}, ""},
+		{"partial header", "*1\r", nil, "*1\r"},
+		{"partial count", "*12", nil, "*12"},
+		{"partial bulk", "*1\r\n$4\r\nPI", nil, "*1\r\n$4\r\nPI"},
+		{"partial bulk end", "*1\r\n$4\r\nPING\r", nil, "*1\r\n$4\r\nPING\r"},
+		{"partial second arg", "*2\r\n$4\r\nECHO\r\n", nil, "*2\r\n$4\r\nECHO\r\n"},
+		{"whole then partial", "*1\r\n$4\r\nPING\r\n*1\r\n$4", [][]string{{"PING"}}, "*1\r\n$4"},
+		{"inline", "PING\r\n", [][]string{{"PING"}}, ""},
+		{"inline lf", "PING\n", [][]string{{"PING"}}, ""},
+		{"inline args", "SET  k\tv \r\n", [][]string{{"SET", "k", "v"}}, ""},
+		{"inline partial", "PIN", nil, "PIN"},
+		{"inline blank lines", "\r\n\n  \r\nPING\r\n", [][]string{{"PING"}}, ""},
+		{"blank lines only", "\r\n\r\n", nil, ""},
+		{"inline double quotes", `SET "a b" "\x41\n\"\\\q"` + "\r\n", [][]string{{"SET", "a b", "A\n\"\\q"}}, ""},
+		{"inline single quotes", `SET 'a "b' 'it\'s\n'` + "\r\n", [][]string{{"SET", `a "b`, `it's\n`}}, ""},
+		{"inline quote inside argument", `SET a"b c" d` + "\n", [][]string{{"SET", "ab c", "d"}}, ""},
+		{"inline empty quotes", `ECHO ""` + "\n", [][]string{{"ECHO", ""}}, ""},
+		{"inline bad hex", `ECHO "\xZZ"` + "\n", [][]string{{"ECHO", "xZZ"}}, ""},
+		{"inline then array", "PING\r\n*1\r\n$4\r\nPING\r\n", [][]string{{"PING"}, {"PING"}}, ""},
+		{"inline vertical tab is data", "ECHO a\vb\fc\r\n", [][]string{{"ECHO", "a\vb\fc"}}, ""},
+		{"inline leading vertical tab", "\v\fPING\n", [][]string{{"PING"}}, ""},
+		{"inline vertical tab after quote", "ECHO \"a\"\vb\n", [][]string{{"ECHO", "a", "b"}}, ""},
+		{"inline nul is data", "ECHO a\x00b\n", [][]string{{"ECHO", "a\x00b"}}, ""},
+		{"two digit length", "*1\r\n$10\r\n0123456789\r\n", [][]string{{"0123456789"}}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var p Parser
+			got, rest, err := parseAll(&p, []byte(tt.in))
+			if err != nil {
+				t.Fatalf("error: %v", err)
+			}
+			if !equalCmds(got, tt.want) || string(rest) != tt.rest {
+				t.Fatalf("got %q rest %q, want %q rest %q", got, rest, tt.want, tt.rest)
+			}
+		})
+	}
+}
+
+func TestParserErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		p    Parser
+		in   string
+		want string
+	}{
+		{"count not a number", Parser{}, "*x\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count empty", Parser{}, "*\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count without lf", Parser{}, "*1\rx", ErrInvalidMultibulkLength.Error()},
+		{"count too big", Parser{}, "*99999999999999999999999\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count over limit", Parser{MaxArgs: 2}, "*3\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count at limit", Parser{MaxArgs: 2}, "*2\r\n$1\r\na\r\n$1\r\nb\r\n", ""},
+		{"expected dollar", Parser{}, "*1\r\n+PING\r\n", "Protocol error: expected '$', got '+'"},
+		{"bulk length not a number", Parser{}, "*1\r\n$x\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk length negative", Parser{}, "*1\r\n$-1\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk length empty", Parser{}, "*1\r\n$\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk over limit", Parser{MaxBulkLen: 3}, "*1\r\n$4\r\nPING\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk at limit", Parser{MaxBulkLen: 4}, "*1\r\n$4\r\nPING\r\n", ""},
+		{"bulk without crlf", Parser{}, "*1\r\n$4\r\nPINGxx", ErrInvalidBulkEnd.Error()},
+		{"inline over limit", Parser{MaxInlineLen: 8}, "ECHO 1234\r\n", ErrInlineTooBig.Error()},
+		{"inline no newline over limit", Parser{MaxInlineLen: 8}, "ECHO 123", ErrInlineTooBig.Error()},
+		{"inline at limit", Parser{MaxInlineLen: 8}, "ECHO 12\n", ""},
+		{"unclosed double quote", Parser{}, `ECHO "abc` + "\r\n", ErrUnbalancedQuotes.Error()},
+		{"unclosed single quote", Parser{}, `ECHO 'abc` + "\r\n", ErrUnbalancedQuotes.Error()},
+		{"trailing backslash", Parser{}, `ECHO "abc\` + "\r\n", ErrUnbalancedQuotes.Error()},
+		{"text after quote", Parser{}, `ECHO "a"b` + "\r\n", ErrUnbalancedQuotes.Error()},
+		{"expected dollar got newline", Parser{}, "*1\r\n\n", "Protocol error: expected '$', got ' '"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := parseAll(&tt.p, []byte(tt.in))
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("error: %v", err)
+				}
+				return
+			}
+			if _, ok := errors.AsType[*ProtocolError](err); !ok || err.Error() != tt.want {
+				t.Fatalf("error %v, want %s", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestParserErrorIs(t *testing.T) {
+	var p Parser
+	if _, _, err := p.Next([]byte("*1\r\n$x\r\n")); !errors.Is(err, ErrInvalidBulkLength) {
+		t.Fatalf("error %v, want ErrInvalidBulkLength", err)
+	}
+}
+
+// pipeline holds requests of every shape: arrays, inline commands with and
+// without quotes, empty lines and skipped empty arrays.
+const pipeline = "*1\r\n$4\r\nPING\r\n" +
+	"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$10\r\nva\r\nl\x00ue!!\r\n" +
+	"\r\n" +
+	"*0\r\n" +
+	"ECHO   hello\r\n" +
+	`SET "a b" '\'c\'' "\x41\t"` + "\n" +
+	"*2\r\n$3\r\nGET\r\n$0\r\n\r\n"
+
+var pipelineWant = [][]string{
+	{"PING"},
+	{"SET", "key", "va\r\nl\x00ue!!"},
+	{"ECHO", "hello"},
+	{"SET", "a b", "'c'", "A\t"},
+	{"GET", ""},
+}
+
+// TestParserSplit cuts the pipeline at every byte and feeds it in two
+// reads, as a connection would.
+func TestParserSplit(t *testing.T) {
+	in := []byte(pipeline)
+	for cut := 0; cut <= len(in); cut++ {
+		var p Parser
+		var pending []byte
+		var got [][]string
+		for _, part := range [][]byte{in[:cut], in[cut:]} {
+			pending = append(pending, part...)
+			cmds, rest, err := parseAll(&p, pending)
+			if err != nil {
+				t.Fatalf("cut %d: %v", cut, err)
+			}
+			got = append(got, cmds...)
+			pending = append(pending[:0], rest...)
+		}
+		if !equalCmds(got, pipelineWant) || len(pending) != 0 {
+			t.Fatalf("cut %d: got %q pending %q", cut, got, pending)
+		}
+	}
+}
+
+// TestParserByteAtATime feeds the pipeline one byte per read.
+func TestParserByteAtATime(t *testing.T) {
+	var p Parser
+	var pending []byte
+	var got [][]string
+	for _, c := range []byte(pipeline) {
+		pending = append(pending, c)
+		cmds, rest, err := parseAll(&p, pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, cmds...)
+		pending = append(pending[:0], rest...)
+	}
+	if !equalCmds(got, pipelineWant) || len(pending) != 0 {
+		t.Fatalf("got %q pending %q", got, pending)
+	}
+}
+
+func TestParserArgsCapped(t *testing.T) {
+	var p Parser
+	b := []byte("*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+	args, _, err := p.Next(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = append(args[0], 'X')
+	if string(args[1]) != "b" || !bytes.Equal(b, []byte("*2\r\n$1\r\na\r\n$1\r\nb\r\n")) {
+		t.Fatalf("append to an argument changed the input: %q", b)
+	}
+
+	// Appending to the argument list must not write into the parser's
+	// slice, where Next would never clear what it put past the last
+	// request.
+	for _, in := range []string{"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n", "SET k v\r\n"} {
+		args, _, err := p.Next([]byte(in))
+		if err != nil || len(args) != 3 {
+			t.Fatalf("Next(%q) = %q, %v", in, args, err)
+		}
+		if cap(args) != len(args) {
+			t.Fatalf("Next(%q) returned room for %d more arguments", in, cap(args)-len(args))
+		}
+	}
+}
+
+// TestParserReleasesArgs checks that the Parser drops the arguments of
+// a request once it has moved on, so they don't keep its input alive.
+func TestParserReleasesArgs(t *testing.T) {
+	var p Parser
+	stale := func() []string {
+		var got []string
+		for _, a := range p.args[len(p.args):cap(p.args)] {
+			if a != nil {
+				got = append(got, string(a))
+			}
+		}
+		return got
+	}
+	steps := []string{
+		"SET k previous\r\n",
+		"PING\r\n",
+		"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n",
+		"*2\r\n$3\r\nGET\r\n$1\r\nk", // partial
+		"\r\n",                       // blank line: no request
+	}
+	for _, in := range steps {
+		if _, _, err := p.Next([]byte(in)); err != nil {
+			t.Fatal(err)
+		}
+		if got := stale(); len(got) > 0 {
+			t.Fatalf("after %q the parser still holds %q", in, got)
+		}
+	}
+	if _, _, err := p.Next([]byte("*1\r\n$x\r\n")); err == nil || p.args != nil {
+		t.Fatalf("after an error the parser holds %q", p.args[:cap(p.args)])
+	}
+}
+
+// TestParserNoRequestIsNil checks that Next returns nil arguments, not the
+// parser's own empty slice, when b holds no whole request.
+func TestParserNoRequestIsNil(t *testing.T) {
+	var p Parser
+	if args, _, err := p.Next([]byte("SET k v\r\n")); err != nil || len(args) != 3 {
+		t.Fatalf("got %q, %v", args, err)
+	}
+	for _, in := range []string{"", "\r\n", "  \n", "*0\r\n", "*-1\r\n", "*2\r\n$3\r\nGET\r\n", "PIN"} {
+		if args, _, err := p.Next([]byte(in)); err != nil || args != nil {
+			t.Fatalf("Next(%q) = %#v, %v; want nil arguments", in, args, err)
+		}
+	}
+}
+
+// TestParserShrinksArgs checks that a request with many arguments doesn't
+// leave its argument slice behind once a run of small requests follows, and
+// that a workload mixing large and small requests keeps it.
+func TestParserShrinksArgs(t *testing.T) {
+	var p Parser
+	big := []byte(mset(1000)) // 2001 arguments
+	small := []byte("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+	next := func(in []byte, want int) {
+		t.Helper()
+		if args, _, err := p.Next(in); err != nil || len(args) != want {
+			t.Fatalf("got %d arguments, %v; want %d", len(args), err, want)
+		}
+	}
+	next(big, 2001)
+	for range 3 * shrinkAfter {
+		next(small, 2)
+		if cap(p.args) < 2001 {
+			t.Fatalf("a mixed workload dropped the slice: cap %d", cap(p.args))
+		}
+		next(big, 2001)
+	}
+	for i := range shrinkAfter {
+		if cap(p.args) <= keptArgs {
+			t.Fatalf("dropped after %d small requests, want %d", i, shrinkAfter)
+		}
+		next(small, 2)
+	}
+	if cap(p.args) > keptArgs {
+		t.Fatalf("after %d small requests the parser keeps room for %d arguments", shrinkAfter, cap(p.args))
+	}
+}
+
+// TestParserReset checks that Reset drops a large argument slice, keeps the
+// limits, and leaves a partly received request to parse as if nothing
+// happened.
+func TestParserReset(t *testing.T) {
+	p := Parser{MaxArgs: 2001}
+	big := []byte(mset(1000)) // 2001 arguments
+	if args, _, err := p.Next(big); err != nil || len(args) != 2001 {
+		t.Fatalf("got %d arguments, %v; want 2001", len(args), err)
+	}
+	p.Reset()
+	if p.args != nil || p.filled != 0 || p.underused != 0 {
+		t.Fatalf("after Reset the parser holds %d slots, filled %d, underused %d", cap(p.args), p.filled, p.underused)
+	}
+
+	part := big[:len(big)/2]
+	if args, n, err := p.Next(part); err != nil || args != nil || n != 0 {
+		t.Fatalf("partial request: got %d arguments, %d bytes, %v", len(args), n, err)
+	}
+	if p.filled == 0 {
+		t.Fatal("the partial request left no arguments to drop")
+	}
+	p.Reset()
+	if p.args != nil {
+		t.Fatalf("after Reset the parser holds %d slots", cap(p.args))
+	}
+	if args, n, err := p.Next(big); err != nil || len(args) != 2001 || n != len(big) {
+		t.Fatalf("after Reset mid-request: got %d arguments, %d bytes, %v", len(args), n, err)
+	}
+
+	p.Reset()
+	if _, _, err := p.Next([]byte(mset(1001))); !errors.Is(err, ErrInvalidMultibulkLength) {
+		t.Fatalf("after Reset a request over MaxArgs got %v, want %v", err, ErrInvalidMultibulkLength)
+	}
+}
+
+// appendArray encodes args as a RESP array of bulk strings.
+func appendArray(b []byte, args [][]byte) []byte {
+	b = append(b, '*')
+	b = strconv.AppendInt(b, int64(len(args)), 10)
+	b = append(b, '\r', '\n')
+	for _, a := range args {
+		b = append(b, '$')
+		b = strconv.AppendInt(b, int64(len(a)), 10)
+		b = append(b, '\r', '\n')
+		b = append(b, a...)
+		b = append(b, '\r', '\n')
+	}
+	return b
+}
+
+// FuzzParser parses its input whole and split in two at cut, with small
+// limits or, when big is set, the largest. Whole, every argument must lie in
+// the consumed input and read back the same when sent as an array. Split, the
+// parser must find the same commands, error and leftover bytes.
+func FuzzParser(f *testing.F) {
+	f.Add([]byte(pipeline), uint16(17), false)
+	f.Add([]byte("*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n"), uint16(9), true)
+	f.Add([]byte(`SET "a\x41" 'b\'' c`+"\r\n"), uint16(5), false)
+	f.Add([]byte("*-1\r\n\r\n*1\r\n$-1\r\n"), uint16(3), false)
+	f.Add([]byte("*1\r\n$18446744073709551617\r\na\r\n"), uint16(12), true)
+	f.Fuzz(func(t *testing.T, in []byte, cut uint16, big bool) {
+		limits := Parser{MaxArgs: 64, MaxBulkLen: 1 << 10, MaxInlineLen: 1 << 10}
+		if big {
+			limits.MaxArgs, limits.MaxBulkLen = math.MaxInt, math.MaxInt
+		}
+
+		p := limits
+		b := bytes.Clone(in)
+		var want [][]string
+		var wantErr error
+		for {
+			args, n, err := p.Next(b)
+			if n < 0 || n > len(b) {
+				t.Fatalf("consumed %d of %d bytes", n, len(b))
+			}
+			if err != nil {
+				if _, ok := errors.AsType[*ProtocolError](err); !ok {
+					t.Fatalf("error %T %v, want *ProtocolError", err, err)
+				}
+				wantErr = err
+				break
+			}
+			if len(args) == 0 {
+				b = b[n:]
+				break
+			}
+			cmd := make([]string, len(args))
+			for i, a := range args {
+				if cap(a) > 0 && !inside(b[:n], a) {
+					t.Fatalf("argument %q is not inside the consumed input", a)
+				}
+				cmd[i] = string(a)
+			}
+			want = append(want, cmd)
+			var q Parser
+			again, m, err := q.Next(appendArray(nil, args))
+			if err != nil || m == 0 || !slices.EqualFunc(again, args, bytes.Equal) {
+				t.Fatalf("round trip of %q: got %q, %d, %v", args, again, m, err)
+			}
+			b = b[n:]
+		}
+
+		k := int(cut) % (len(in) + 1)
+		q := limits
+		got, pending, err := parseAll(&q, bytes.Clone(in[:k]))
+		if err == nil {
+			var more [][]string
+			more, pending, err = parseAll(&q, append(bytes.Clone(pending), in[k:]...))
+			got = append(got, more...)
+		}
+		if !equalCmds(got, want) || err != wantErr || err == nil && !bytes.Equal(pending, b) {
+			t.Fatalf("split at %d: got %q, %v, pending %q; whole: %q, %v, pending %q",
+				k, got, err, pending, want, wantErr, b)
+		}
+	})
+}
+
+// inside reports whether a's memory lies within b's.
+func inside(b, a []byte) bool {
+	for i := range b {
+		if &b[i] == &a[0] {
+			return i+len(a) <= len(b)
+		}
+	}
+	return false
+}
+
+func TestParserNoAllocs(t *testing.T) {
+	inputs := map[string][]byte{
+		"array":    []byte("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n"),
+		"inline":   []byte("SET key value\r\n"),
+		"quoted":   []byte(`SET "key" "va\x6cue"` + "\r\n"),
+		"partial":  []byte("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nval"),
+		"pipeline": []byte(pipeline),
+		// Near and above keptArgs, where the slice's rounded-up capacity
+		// must not make the parser drop and grow it on every request.
+		"mset1001": []byte(mset(500)),
+		"mset1023": []byte(mset(511)),
+		"mset3001": []byte(mset(1500)),
+	}
+	for name, in := range inputs {
+		t.Run(name, func(t *testing.T) {
+			var p Parser
+			b := bytes.Clone(in)
+			parse := func() {
+				copy(b, in)
+				rest := b
+				for {
+					args, n, err := p.Next(rest)
+					rest = rest[n:]
+					if err != nil || len(args) == 0 {
+						return
+					}
+				}
+			}
+			parse() // grow the argument slice
+			zeroAllocs(t, parse)
+		})
+	}
+}
+
+func BenchmarkParser(b *testing.B) {
+	big := strings.Repeat("x", 16<<10)
+	benchmarks := []struct {
+		name string
+		in   string
+	}{
+		{"ping", "*1\r\n$4\r\nPING\r\n"},
+		{"set", "*3\r\n$3\r\nSET\r\n$10\r\nkey:000001\r\n$10\r\nvalue:0001\r\n"},
+		{"set16k", "*3\r\n$3\r\nSET\r\n$10\r\nkey:000001\r\n$16384\r\n" + big + "\r\n"},
+		{"mset100", mset(100)},
+		{"inline", "SET key:000001 value:0001\r\n"},
+		{"inline-quoted", `SET "key:000001" "value:\x30001"` + "\r\n"},
+		{"pipeline100", strings.Repeat("*3\r\n$3\r\nSET\r\n$10\r\nkey:000001\r\n$10\r\nvalue:0001\r\n", 100)},
+	}
+	for _, bm := range benchmarks {
+		b.Run(bm.name, func(b *testing.B) {
+			in := []byte(bm.in)
+			buf := bytes.Clone(in)
+			var p Parser
+			b.SetBytes(int64(len(in)))
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(buf, in)
+				rest := buf
+				for {
+					args, n, err := p.Next(rest)
+					rest = rest[n:]
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(args) == 0 {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkParserSplit measures a 16 KiB SET that arrives in 1 KiB reads,
+// so each read parses the headers again.
+func BenchmarkParserSplit(b *testing.B) {
+	in := []byte("*3\r\n$3\r\nSET\r\n$10\r\nkey:000001\r\n$16384\r\n" + strings.Repeat("x", 16<<10) + "\r\n")
+	var p Parser
+	b.SetBytes(int64(len(in)))
+	b.ReportAllocs()
+	for b.Loop() {
+		for end := 1 << 10; ; end += 1 << 10 {
+			end = min(end, len(in))
+			args, _, err := p.Next(in[:end])
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(args) > 0 {
+				break
+			}
+		}
+	}
+}
+
+func mset(n int) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "*%d\r\n$4\r\nMSET\r\n", 2*n+1)
+	for i := range n {
+		k, v := fmt.Sprintf("key:%06d", i), fmt.Sprintf("val:%06d", i)
+		fmt.Fprintf(&sb, "$%d\r\n%s\r\n$%d\r\n%s\r\n", len(k), k, len(v), v)
+	}
+	return sb.String()
+}

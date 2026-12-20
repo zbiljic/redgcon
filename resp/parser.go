@@ -1,0 +1,384 @@
+package resp
+
+import (
+	"bytes"
+	"slices"
+)
+
+// The limits a zero [Parser] field stands for. They are Redis's defaults.
+const (
+	// DefaultMaxArgs is the default for [Parser.MaxArgs].
+	DefaultMaxArgs = 1024 * 1024
+
+	// DefaultMaxBulkLen is the default for [Parser.MaxBulkLen], Redis's
+	// proto-max-bulk-len.
+	DefaultMaxBulkLen = 512 << 20
+
+	// DefaultMaxInlineLen is the default for [Parser.MaxInlineLen], Redis's
+	// PROTO_INLINE_MAX_SIZE.
+	DefaultMaxInlineLen = 64 << 10
+)
+
+// Parser splits client requests into their arguments. It reads two forms of
+// request: an array of bulk strings ("*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n"), which
+// clients send, and an inline command ("ECHO hi\r\n"), which people type into
+// telnet or redis-cli.
+//
+// The zero value is ready to use with the default limits. A Parser keeps the
+// argument slice it returns and reuses it, so it allocates only when a request
+// has more arguments than it has room for. When the slice has room for more
+// than 1024 arguments and 64 requests in a row have each used less than half
+// of it, the Parser drops it. A connection that goes idle after a large
+// request keeps the slice until [Parser.Reset]. Between calls a Parser refers
+// only to the input of the last request it parsed, whole or in part. A Parser
+// is not safe for concurrent use: give each connection its own.
+type Parser struct {
+	// MaxArgs is the most arguments an array request may have. Zero means
+	// [DefaultMaxArgs]. Inline commands are bounded by MaxInlineLen instead.
+	MaxArgs int
+
+	// MaxBulkLen is the longest bulk string an array request may have, in
+	// bytes. Zero means [DefaultMaxBulkLen].
+	MaxBulkLen int
+
+	// MaxInlineLen is the longest inline command, in bytes, line ending
+	// included. Zero means [DefaultMaxInlineLen].
+	MaxInlineLen int
+
+	// args holds the arguments of the last request parsed, whole or in
+	// part, with the capacity grown so far.
+	args [][]byte
+
+	// filled is how many slots of args, from the start, may point into
+	// input.
+	filled int
+
+	// underused counts the requests in a row that have used less than half
+	// of an args larger than keptArgs.
+	underused int
+}
+
+// A Parser keeps an argument slice with room for up to keptArgs arguments.
+// It drops a larger one after shrinkAfter requests in a row have each used
+// less than half of it. Requiring a run of them means a workload that mixes
+// large and small requests keeps its slice instead of growing it again
+// every time.
+const (
+	keptArgs    = 1024
+	shrinkAfter = 64
+)
+
+// Next parses the first request in b and returns its arguments and the
+// number of bytes it consumed.
+//
+// The arguments are sub-slices of b, capped at their length, so appending to
+// one copies it rather than overwriting b. The slice that holds them is
+// capped too, so appending to it copies it rather than writing into the
+// Parser. They stay valid until the next call to Next and while b is
+// unchanged.
+//
+// When b doesn't hold a whole request, Next returns no arguments. It may still
+// consume bytes: like Redis, it skips empty lines and arrays with a count of 0
+// or less. The caller drops the n bytes and calls Next again with more data,
+// so a server's read loop is:
+//
+//	for {
+//		args, n, err := p.Next(buf)
+//		buf = buf[n:]
+//		if err != nil || len(args) == 0 {
+//			break // on err: w.WriteError("ERR " + err.Error()), then close
+//		}
+//		// handle args
+//	}
+//
+// A quoted argument in an inline command, such as "a\tb", is decoded in place:
+// Next rewrites the bytes of b that the line spans. It does so only when the
+// whole line has arrived.
+//
+// A malformed request returns a *[ProtocolError]. The connection can't
+// recover from one: the server should send the error and close it.
+//
+//noalloc:root
+func (p *Parser) Next(b []byte) (args [][]byte, n int, err error) {
+	for n < len(b) {
+		var used int
+		if b[n] == '*' {
+			args, used, err = p.parseArray(b[n:])
+		} else {
+			args, used, err = p.parseInline(b[n:])
+		}
+		if err != nil {
+			p.args, p.filled = nil, 0
+			return nil, n, err
+		}
+		if used == 0 {
+			break
+		}
+		n += used
+		if len(args) > 0 {
+			break
+		}
+	}
+	// Drop the arguments of an earlier request that this one didn't
+	// overwrite, so they don't keep the input they point into alive. A call
+	// that parses nothing, such as the last one on a buffer, leaves the
+	// arguments of the request before it.
+	if len(p.args) < p.filled {
+		clear(p.args[len(p.args):p.filled])
+	}
+	p.filled = len(p.args)
+	if len(args) == 0 {
+		// Not args, which may be the parser's empty slice after a blank
+		// line: a caller appending to it would write into the parser.
+		return nil, n, nil
+	}
+	if cap(p.args) > keptArgs {
+		p.shrink(len(args))
+	}
+	return slices.Clip(args), n, nil
+}
+
+// Reset drops the argument slice and the references it holds into earlier
+// input, and keeps the limits. Call it between calls to [Parser.Next], for
+// example when the connection goes idle, to free the memory of a large
+// request. It is safe with part of a request still to come, because Next
+// parses each request from its first byte; the next request allocates a new
+// slice. Like Next, it must not run at the same time as another call on the
+// Parser: an idle sweep that runs on its own goroutine, such as a timer's,
+// must hand the call to the goroutine that calls Next.
+func (p *Parser) Reset() {
+	p.args, p.filled, p.underused = nil, 0, 0
+}
+
+// shrink drops args once shrinkAfter requests in a row, the last of them
+// with n arguments, have used less than half of it.
+func (p *Parser) shrink(n int) {
+	if 2*n >= cap(p.args) {
+		p.underused = 0
+		return
+	}
+	p.underused++
+	if p.underused >= shrinkAfter {
+		p.args, p.filled, p.underused = nil, 0, 0
+	}
+}
+
+// parseArray parses an array of bulk strings that starts at b[0], which is
+// '*'. It returns n == 0 when b holds only part of the array.
+func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
+	maxArgs := p.MaxArgs
+	if maxArgs <= 0 {
+		maxArgs = DefaultMaxArgs
+	}
+	count, i, err := parseLen(b, 1, maxArgs, true, ErrInvalidMultibulkLength)
+	if err != nil || i == 0 {
+		return nil, 0, err
+	}
+	if count <= 0 {
+		return nil, i, nil
+	}
+	maxBulk := p.MaxBulkLen
+	if maxBulk <= 0 {
+		maxBulk = DefaultMaxBulkLen
+	}
+	args = p.args[:0]
+	for range count {
+		if i >= len(b) {
+			break
+		}
+		if b[i] != '$' {
+			return nil, 0, expectedBulkErrors[b[i]]
+		}
+		size, j, err := parseLen(b, i+1, maxBulk, false, ErrInvalidBulkLength)
+		if err != nil {
+			return nil, 0, err
+		}
+		if j == 0 || size > len(b)-j-2 {
+			break
+		}
+		end := j + size
+		if b[end] != '\r' || b[end+1] != '\n' {
+			return nil, 0, ErrInvalidBulkEnd
+		}
+		args = append(args, b[j:end:end])
+		i = end + 2
+	}
+	p.args = args
+	if len(args) < count {
+		return nil, 0, nil
+	}
+	return args, i, nil
+}
+
+// parseLen parses the number that starts at b[i] and ends with "\r\n", as in
+// an array or bulk string header. It returns the number and the index after
+// the "\r\n", or next == 0 when b ends first. A number above limit, a sign
+// unless signed allows it, or any other byte returns invalid.
+func parseLen(b []byte, i, limit int, signed bool, invalid error) (n, next int, err error) {
+	neg := false
+	if signed && i < len(b) && b[i] == '-' {
+		neg = true
+		i++
+	}
+	start := i
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c == '\r' {
+			break
+		}
+		if c < '0' || c > '9' {
+			return 0, 0, invalid
+		}
+		n = n*10 + int(c-'0')
+		if n > limit {
+			return 0, 0, invalid
+		}
+	}
+	switch {
+	case i+1 >= len(b):
+		return 0, 0, nil
+	case i == start || b[i+1] != '\n':
+		return 0, 0, invalid
+	case neg:
+		return -n, i + 2, nil
+	}
+	return n, i + 2, nil
+}
+
+// parseInline parses an inline command: one line of arguments separated by
+// spaces. It returns n == 0 when b holds no "\n".
+func (p *Parser) parseInline(b []byte) (args [][]byte, n int, err error) {
+	maxLen := p.MaxInlineLen
+	if maxLen <= 0 {
+		maxLen = DefaultMaxInlineLen
+	}
+	nl := bytes.IndexByte(b, '\n')
+	if nl < 0 {
+		if len(b) >= maxLen {
+			return nil, 0, ErrInlineTooBig
+		}
+		return nil, 0, nil
+	}
+	if nl >= maxLen {
+		return nil, 0, ErrInlineTooBig
+	}
+	line := b[:nl]
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	args, err = p.splitInline(line)
+	if err != nil {
+		return nil, 0, err
+	}
+	return args, nl + 1, nil
+}
+
+// splitInline splits line into arguments the way Redis's sdssplitargs does.
+// Arguments are separated by whitespace. An unquoted argument ends at a space,
+// "\t", "\r" or "\n", so "\v" and "\f" inside one are data. A quote starts
+// a quoted part of the argument, which runs to its closing quote and ends the
+// argument there: whitespace or the end of the line must follow. Double quotes
+// allow the escapes \n, \r, \t, \b, \a and \xHH, and a backslash before any
+// other byte stands for that byte. Single quotes allow only \'. Redis ends the
+// line at a NUL byte, as C strings do; here NUL is data.
+func (p *Parser) splitInline(line []byte) ([][]byte, error) {
+	args := p.args[:0]
+	i := 0
+	for {
+		for i < len(line) && isSpace(line[i]) {
+			i++
+		}
+		if i == len(line) {
+			break
+		}
+		start := i
+		for i < len(line) && !stopsUnquoted[line[i]] {
+			i++
+		}
+		end := i
+		if i < len(line) && (line[i] == '"' || line[i] == '\'') {
+			var ok bool
+			end, i, ok = unquoteSpan(line, i, i+1, line[i])
+			if !ok {
+				p.args = args
+				return nil, ErrUnbalancedQuotes
+			}
+		}
+		args = append(args, line[start:end:end])
+	}
+	p.args = args
+	return args, nil
+}
+
+// unquoteSpan decodes a quoted span whose opening quote q is just before
+// line[r], writing the bytes from line[w], which is at most r. It returns
+// where the decoded argument ends, where reading stopped, and false for an
+// unbalanced quote. The closing quote must be followed by whitespace or the
+// end of the line.
+func unquoteSpan(line []byte, w, r int, q byte) (end, next int, ok bool) {
+	for r < len(line) {
+		c := line[r]
+		switch {
+		case c == q:
+			r++
+			if r < len(line) && !isSpace(line[r]) {
+				return 0, 0, false
+			}
+			return w, r, true
+		case c == '\\' && q == '"' && len(line)-r > 3 && line[r+1] == 'x' &&
+			isHex(line[r+2]) && isHex(line[r+3]):
+			c = unhex(line[r+2])<<4 | unhex(line[r+3])
+			r += 4
+		case c == '\\' && q == '"' && r+1 < len(line):
+			c = unescape(line[r+1])
+			r += 2
+		case c == '\\' && q == '\'' && r+1 < len(line) && line[r+1] == '\'':
+			r += 2
+			c = '\''
+		default:
+			r++
+		}
+		line[w] = c
+		w++
+	}
+	return 0, 0, false
+}
+
+// isSpace reports whether c is ASCII whitespace, as C's isspace does.
+func isSpace(c byte) bool {
+	return c == ' ' || c >= '\t' && c <= '\r'
+}
+
+// stopsUnquoted marks the bytes that end an unquoted inline argument, as in
+// sdssplitargs (a narrower set than isSpace), and the quotes that start
+// a quoted part of one.
+var stopsUnquoted = [256]bool{' ': true, '\t': true, '\r': true, '\n': true, '"': true, '\'': true}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'f'
+}
+
+func unhex(c byte) byte {
+	if c <= '9' {
+		return c - '0'
+	}
+	return (c | 0x20) - 'a' + 10
+}
+
+// unescape returns the byte a backslash followed by c stands for inside
+// double quotes.
+func unescape(c byte) byte {
+	switch c {
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	case 't':
+		return '\t'
+	case 'b':
+		return '\b'
+	case 'a':
+		return '\a'
+	}
+	return c
+}
