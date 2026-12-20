@@ -118,6 +118,18 @@ func TestParserErrors(t *testing.T) {
 		{"trailing backslash", Parser{}, `ECHO "abc\` + "\r\n", ErrUnbalancedQuotes.Error()},
 		{"text after quote", Parser{}, `ECHO "a"b` + "\r\n", ErrUnbalancedQuotes.Error()},
 		{"expected dollar got newline", Parser{}, "*1\r\n\n", "Protocol error: expected '$', got ' '"},
+		{"count leading zero", Parser{}, "*01\r\n$4\r\nPING\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count negative zero", Parser{}, "*-0\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count negative leading zero", Parser{}, "*-01\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count zeros", Parser{}, "*" + strings.Repeat("0", 1<<16), ErrInvalidMultibulkLength.Error()},
+		{"negative count zeros", Parser{}, "*-" + strings.Repeat("0", 1<<16), ErrInvalidMultibulkLength.Error()},
+		{"count overflow", Parser{MaxArgs: math.MaxInt}, "*" + overMaxInt + "\r\n", ErrInvalidMultibulkLength.Error()},
+		{"bulk leading zero", Parser{}, "*1\r\n$04\r\nPING\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk long leading zero", Parser{}, "*1\r\n$0004\r\nPING\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk zeros", Parser{}, "*1\r\n$" + strings.Repeat("0", 1<<16), ErrInvalidBulkLength.Error()},
+		{"bulk length max int", Parser{MaxBulkLen: math.MaxInt}, "*1\r\n$" + strconv.Itoa(math.MaxInt) + "\r\n", ""},
+		{"bulk length overflow", Parser{MaxBulkLen: math.MaxInt}, "*1\r\n$" + overMaxInt + "\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk length wraps", Parser{MaxBulkLen: math.MaxInt}, "*1\r\n$18446744073709551617\r\na\r\n", ErrInvalidBulkLength.Error()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -134,6 +146,9 @@ func TestParserErrors(t *testing.T) {
 		})
 	}
 }
+
+// overMaxInt is math.MaxInt+1 in decimal.
+var overMaxInt = strconv.FormatUint(uint64(math.MaxInt)+1, 10)
 
 func TestParserErrorIs(t *testing.T) {
 	var p Parser

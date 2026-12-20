@@ -170,11 +170,36 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 	if maxArgs <= 0 {
 		maxArgs = DefaultMaxArgs
 	}
-	count, i, err := parseLen(b, 1, maxArgs, true, ErrInvalidMultibulkLength)
-	if err != nil || i == 0 {
-		return nil, 0, err
+	var count, i int
+	switch {
+	// Most requests have fewer than ten arguments: read a one-digit count
+	// before calling parseUint.
+	case len(b) >= 4 && isDigit(b[1]) && b[2] == '\r' && b[3] == '\n':
+		count, i = int(b[1]-'0'), 4
+	case len(b) >= 2 && b[1] == '-':
+		// A negative count, such as "*-1", is a null array, which Redis
+		// skips.
+		// "*-0" is invalid: after the sign, the number must not be zero.
+		count, i, ok := parseUint(b, 2, maxArgs)
+		if !ok || i > 0 && count == 0 {
+			return nil, 0, ErrInvalidMultibulkLength
+		}
+		return nil, i, nil
+	default:
+		var ok bool
+		count, i, ok = parseUint(b, 1, maxArgs)
+		if !ok {
+			return nil, 0, ErrInvalidMultibulkLength
+		}
+		if i == 0 {
+			return nil, 0, nil
+		}
 	}
-	if count <= 0 {
+	// The one-digit case above skips the limit that parseUint checks.
+	if count > maxArgs {
+		return nil, 0, ErrInvalidMultibulkLength
+	}
+	if count == 0 {
 		return nil, i, nil
 	}
 	maxBulk := p.MaxBulkLen
@@ -183,18 +208,40 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 	}
 	args = p.args[:0]
 	for range count {
-		if i >= len(b) {
-			break
-		}
-		if b[i] != '$' {
+		// Most bulk strings in requests are shorter than 100 bytes, so
+		// read a length of one or two digits here before calling parseUint.
+		// Like parseUint, these reject a leading zero: b[i+1]-'1' < 9 holds
+		// for '1' to '9' only, since bytes below '1' wrap around. Each case
+		// tests the '\r' first, which tells a one-digit length from a
+		// longer one in one compare. Slicing b[i:] to drop the bounds
+		// checks measured slower.
+		var size, j int
+		switch {
+		case len(b)-i > 3 && b[i+2] == '\r' && b[i] == '$' && isDigit(b[i+1]) && b[i+3] == '\n':
+			size, j = int(b[i+1]-'0'), i+4
+		case len(b)-i > 4 && b[i+3] == '\r' && b[i] == '$' && b[i+1]-'1' < 9 && isDigit(b[i+2]) && b[i+4] == '\n':
+			size, j = int(b[i+1]-'0')*10+int(b[i+2]-'0'), i+5
+		case i >= len(b):
+			// Keep the slice push may have grown, even for a partial
+			// request.
+			p.args = args
+			return nil, 0, nil
+		case b[i] != '$':
 			return nil, 0, expectedBulkErrors[b[i]]
+		default:
+			var ok bool
+			size, j, ok = parseUint(b, i+1, maxBulk)
+			if !ok {
+				return nil, 0, ErrInvalidBulkLength
+			}
 		}
-		size, j, err := parseLen(b, i+1, maxBulk, false, ErrInvalidBulkLength)
-		if err != nil {
-			return nil, 0, err
+		// The one- and two-digit cases skip the limit that parseUint checks.
+		if size > maxBulk {
+			return nil, 0, ErrInvalidBulkLength
 		}
 		if j == 0 || size > len(b)-j-2 {
-			break
+			p.args = args
+			return nil, 0, nil
 		}
 		end := j + size
 		if b[end] != '\r' || b[end+1] != '\n' {
@@ -204,45 +251,46 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 		i = end + 2
 	}
 	p.args = args
-	if len(args) < count {
-		return nil, 0, nil
-	}
 	return args, i, nil
 }
 
-// parseLen parses the number that starts at b[i] and ends with "\r\n", as in
-// an array or bulk string header. It returns the number and the index after
-// the "\r\n", or next == 0 when b ends first. A number above limit, a sign
-// unless signed allows it, or any other byte returns invalid.
-func parseLen(b []byte, i, limit int, signed bool, invalid error) (n, next int, err error) {
-	neg := false
-	if signed && i < len(b) && b[i] == '-' {
-		neg = true
-		i++
-	}
+// parseUint parses the decimal number that starts at b[i] and ends with
+// "\r\n", as in an array or bulk string header. It returns the number and
+// the index after the "\r\n", or next == 0 when b ends first. It returns
+// ok == false for no digits, a leading zero, a number above limit, or any
+// other byte. So a header that hasn't ended yet holds at most as many digits
+// as limit has: a client can't make the caller buffer one without end.
+func parseUint(b []byte, i, limit int) (n, next int, ok bool) {
 	start := i
+	// Indexes are compared as remaining lengths, len(b)-i, because i+1
+	// could overflow when b is math.MaxInt bytes long, on 32-bit systems.
+	if len(b)-i > 1 && b[i] == '0' && b[i+1] != '\r' {
+		return 0, 0, false
+	}
+	// n*10+d > limit, checked without computing it, which could overflow:
+	// n > limit10, or n == limit10 and d > limitLast.
+	limit10, limitLast := limit/10, limit%10
 	for ; i < len(b); i++ {
 		c := b[i]
 		if c == '\r' {
 			break
 		}
-		if c < '0' || c > '9' {
-			return 0, 0, invalid
+		if !isDigit(c) {
+			return 0, 0, false
 		}
-		n = n*10 + int(c-'0')
-		if n > limit {
-			return 0, 0, invalid
+		d := int(c - '0')
+		if n >= limit10 && (n > limit10 || d > limitLast) {
+			return 0, 0, false
 		}
+		n = n*10 + d
 	}
 	switch {
-	case i+1 >= len(b):
-		return 0, 0, nil
+	case len(b)-i <= 1:
+		return 0, 0, true
 	case i == start || b[i+1] != '\n':
-		return 0, 0, invalid
-	case neg:
-		return -n, i + 2, nil
+		return 0, 0, false
 	}
-	return n, i + 2, nil
+	return n, i + 2, true
 }
 
 // parseInline parses an inline command: one line of arguments separated by
@@ -344,6 +392,11 @@ func unquoteSpan(line []byte, w, r int, q byte) (end, next int, ok bool) {
 	return 0, 0, false
 }
 
+// isDigit reports whether c is an ASCII decimal digit.
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
 // isSpace reports whether c is ASCII whitespace, as C's isspace does.
 func isSpace(c byte) bool {
 	return c == ' ' || c >= '\t' && c <= '\r'
@@ -382,3 +435,4 @@ func unescape(c byte) byte {
 	}
 	return c
 }
+
