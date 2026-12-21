@@ -6,7 +6,17 @@
     ":separateMultipleMajorReleases"
   ],
   "schedule": ["* 0-6 * * 1"],
-  "enabledManagers": ["github-actions", "gomod", "mise"],
+  "enabledManagers": ["custom.regex", "dockerfile", "github-actions", "gomod", "mise"],
+  "customManagers": [
+    {
+      "description": ["Update Go tools installed in Dockerfiles"],
+      "customType": "regex",
+      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+ARG \\w+=(?<currentValue>\\S+)"
+      ]
+    }
+  ],
   "packageRules": [
     {
       "description": ["Automerge non-major updates"],
@@ -14,6 +24,11 @@
       "automerge": true,
       "automergeStrategy": "rebase",
       "automergeType": "branch"
+    },
+    {
+      "description": ["Review mutation testing updates: CI doesn't run the image"],
+      "matchFileNames": [".config/mutation/**"],
+      "automerge": false
     },
     {
       "description": ["Use ci semantic type for workflow dependencies"],
