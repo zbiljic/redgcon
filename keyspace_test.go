@@ -239,6 +239,19 @@ func TestCommandsKeyspaceNoAllocs(t *testing.T) {
 	}
 }
 
+// BenchmarkCommandsKeyspace measures a command that locks its key.
+func BenchmarkCommandsKeyspace(b *testing.B) {
+	cmds := kvCommands(b)
+	c := &Conn{ks: keyspace.New()}
+	callOn(cmds, c, "SET", "counter", "1")
+	args := [][]byte{[]byte("GET"), []byte("counter")}
+	b.ReportAllocs()
+	for b.Loop() {
+		c.w.Reset(c.w.Bytes()[:0])
+		cmds.Serve(c, args)
+	}
+}
+
 func TestOnTickExpires(t *testing.T) {
 	ks := keyspace.New()
 	now := time.Unix(1000, 0)
