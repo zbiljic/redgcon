@@ -1,0 +1,6 @@
+# The build needs the library and examples/server; leave out the rest.
+.git
+.bin
+.cache
+docs
+examples/goredis

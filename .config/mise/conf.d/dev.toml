@@ -34,6 +34,10 @@ depends = ["go:test"]
 description = "Run mutation testing in Docker with CPU and memory limits"
 run = ".config/mutation/run.sh"
 
+[tasks.compat]
+description = "Check the example server with redis-cli and redis-benchmark in Docker"
+run = ".config/compat/run.sh"
+
 [tasks.compile]
 description = "Compile the project"
 depends = ["go:compile"]
