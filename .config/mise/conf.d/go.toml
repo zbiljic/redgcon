@@ -38,4 +38,6 @@ run = "CGO_ENABLED=0 go build ./..."
 
 [tasks."go:noalloc"]
 description = "Check //noalloc:root functions for heap allocations"
-run = "noalloc ./..."
+# The examples are left out: they are applications, and a handler they pass
+# to a Server would count as the library's.
+run = "noalloc $(go list ./... | grep -v /examples/)"
