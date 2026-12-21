@@ -30,6 +30,10 @@ depends = ["go:noalloc"]
 description = "Run tests"
 depends = ["go:test"]
 
+[tasks.mutation]
+description = "Run mutation testing in Docker with CPU and memory limits"
+run = ".config/mutation/run.sh"
+
 [tasks.compile]
 description = "Compile the project"
 depends = ["go:compile"]
