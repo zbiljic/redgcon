@@ -457,9 +457,6 @@ func TestServerShutdownBeforeServe(t *testing.T) {
 }
 
 func TestServerErrors(t *testing.T) {
-	if err := (&Server{}).ListenAndServe(); err == nil {
-		t.Error("ListenAndServe without a handler succeeded")
-	}
 	// gnet removes a Unix socket's path, so the server refuses one that
 	// isn't a socket.
 	dir := t.TempDir()
@@ -616,4 +613,30 @@ func TestProtoAddr(t *testing.T) {
 			t.Errorf("protoAddr(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
+}
+
+// TestServerDefaultCommands checks that a Server with no Handler serves
+// DefaultCommands, and that each connection gets the next ID.
+func TestServerDefaultCommands(t *testing.T) {
+	dir, err := os.MkdirTemp("", "redgcon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s.sock")
+	start(t, &Server{Addr: "unix://" + path}, "unix", path) // its check takes ID 1
+
+	c := dial(t, "unix", path)
+	send(t, c, array("HELLO", "3")+array("COMMAND", "COUNT")+array("NOPE"))
+	expect(t, c, "%7\r\n"+bulk("server")+bulk("redgcon")+bulk("version")+bulk("7.4.0")+
+		bulk("proto")+":3\r\n"+bulk("id")+":2\r\n"+bulk("mode")+bulk("standalone")+
+		bulk("role")+bulk("master")+bulk("modules")+"*0\r\n")
+	n := len(DefaultCommands.sorted)
+	expect(t, c, ":"+strconv.Itoa(n)+"\r\n")
+	expect(t, c, "-ERR unknown command 'NOPE', with args beginning with: \r\n")
+
+	c2 := dial(t, "unix", path)
+	send(t, c2, array("HELLO"))
+	expect(t, c2, "*14\r\n"+bulk("server")+bulk("redgcon")+bulk("version")+bulk("7.4.0")+
+		bulk("proto")+":2\r\n"+bulk("id")+":3\r\n")
 }

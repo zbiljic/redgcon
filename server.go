@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/panjf2000/gnet/v2"
@@ -47,7 +48,7 @@ type Server struct {
 	// refuses a path that exists and isn't a socket.
 	Addr string
 
-	// Handler handles every command. It is required.
+	// Handler handles every command. Nil means [DefaultCommands].Serve.
 	Handler Handler
 
 	// Accept, if set, is called for each new connection and closes it by
@@ -86,6 +87,8 @@ type Server struct {
 	// Logger receives gnet's log messages. Nil means none are logged.
 	Logger *slog.Logger
 
+	nextID atomic.Uint64 // the last connection ID handed out
+
 	mu       sync.Mutex
 	started  bool
 	shutdown bool
@@ -98,8 +101,9 @@ type Server struct {
 // occurs or [Server.Shutdown] is called, when it returns [ErrServerClosed].
 // A Server serves only once.
 func (s *Server) ListenAndServe() error {
-	if s.Handler == nil {
-		return errors.New("redgcon: Server.Handler is nil")
+	handler := s.Handler
+	if handler == nil {
+		handler = DefaultCommands.Serve
 	}
 	addr := protoAddr(s.Addr)
 
@@ -120,7 +124,7 @@ func (s *Server) ListenAndServe() error {
 
 	err := checkSocketPath(addr)
 	if err == nil {
-		err = gnet.Run(&events{srv: s, handler: s.Handler}, addr, s.options()...)
+		err = gnet.Run(&events{srv: s, handler: handler}, addr, s.options()...)
 	}
 
 	s.mu.Lock()
@@ -262,6 +266,7 @@ func (e *events) OnOpen(gc gnet.Conn) ([]byte, gnet.Action) {
 	s := e.srv
 	c := &Conn{
 		gc: gc,
+		id: s.nextID.Add(1),
 		parser: resp.Parser{
 			MaxArgs:      s.MaxArgs,
 			MaxBulkLen:   s.MaxBulkLen,
@@ -366,7 +371,9 @@ func (e *events) OnTraffic(gc gnet.Conn) gnet.Action {
 			c.need = c.parser.Need()
 			break
 		}
-		e.handler(c, args) //noalloc:exempt handler: the application's handler, checked on its own
+		// noalloc checks the handlers it can see reach here, such as
+		// Commands.Serve; an application checks its own.
+		e.handler(c, args)
 		if len(c.w.Bytes()) >= flushSize {
 			if err := c.flush(); err != nil {
 				return gnet.Close

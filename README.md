@@ -5,21 +5,23 @@ RESP3). It runs on [gnet](https://github.com/panjf2000/gnet) event loops
 instead of a goroutine per connection.
 
 ```go
-srv := &redgcon.Server{
-	Addr: ":6380",
+redgcon.Register(redgcon.Command{
+	Name:    "ping",
+	Arity:   1,
+	Flags:   redgcon.FlagFast,
+	Summary: "Returns PONG.",
 	Handler: func(conn *redgcon.Conn, args [][]byte) {
-		if bytes.EqualFold(args[0], []byte("PING")) {
-			conn.WriteString("PONG")
-			return
-		}
-		conn.WriteError("ERR unknown command")
+		conn.WriteString("PONG")
 	},
-}
+})
+srv := &redgcon.Server{Addr: ":6380"} // serves redgcon.DefaultCommands
 err := srv.ListenAndServe()
 ```
 
-Parsing a request, calling the handler and encoding its reply don't
-allocate. [examples/server](examples/server) is a small in-memory server to
-try with `redis-cli` and `redis-benchmark`.
+A table of commands checks each command's number of arguments and answers
+`COMMAND` and `HELLO` from their metadata. Parsing a request, finding its
+command and encoding the reply don't allocate.
+[examples/server](examples/server) is a small in-memory server to try with
+`redis-cli` and `redis-benchmark`.
 
 The library is at an early stage and its API may change.

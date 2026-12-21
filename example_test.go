@@ -40,3 +40,25 @@ func ExampleServer() {
 		log.Print(err)
 	}
 }
+
+func ExampleCommands() {
+	cmds := redgcon.NewCommands()
+	err := cmds.Add(redgcon.Command{
+		Name:     "strlen",
+		Arity:    2, // STRLEN key
+		Flags:    redgcon.FlagReadOnly | redgcon.FlagFast,
+		FirstKey: 1, LastKey: 1, KeyStep: 1,
+		Summary: "Returns the length of a string value.",
+		Group:   "string",
+		Handler: func(conn *redgcon.Conn, args [][]byte) {
+			conn.WriteInt(len(args[1])) // a stand-in for looking up the key
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := &redgcon.Server{Addr: ":6380", Handler: cmds.Serve}
+	if err := srv.ListenAndServe(); err != nil {
+		log.Print(err)
+	}
+}

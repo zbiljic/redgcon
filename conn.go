@@ -34,6 +34,8 @@ type Conn struct {
 	w      resp.Writer
 	parser resp.Parser
 	ctx    any
+	id     uint64
+	name   string
 
 	// need, if above zero, is the size of a request that is still
 	// arriving, from resp.Parser.Need: the server waits until it has that
@@ -59,6 +61,17 @@ func (c *Conn) Context() any { return c.ctx }
 // SetContext stores a value with the connection, such as the client's
 // selected database or authentication state.
 func (c *Conn) SetContext(v any) { c.ctx = v }
+
+// ID returns the connection's ID, unique among the connections the
+// server has opened, starting at 1.
+func (c *Conn) ID() uint64 { return c.id }
+
+// Name returns the name the client gave the connection, as with
+// HELLO's SETNAME option, or "".
+func (c *Conn) Name() string { return c.name }
+
+// SetName sets the connection's name, as CLIENT SETNAME does.
+func (c *Conn) SetName(name string) { c.name = name }
 
 // RemoteAddr returns the client's address.
 func (c *Conn) RemoteAddr() net.Addr { return c.gc.RemoteAddr() }
