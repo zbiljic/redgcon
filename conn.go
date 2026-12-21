@@ -52,9 +52,13 @@ type Conn struct {
 	// many bytes before parsing it again.
 	need int
 
-	// err is the protocol error that closes the connection, reported to
-	// Server.Closed.
+	// err is the protocol error or ErrOutputLimit that closes the
+	// connection, reported to Server.Closed.
 	err error
+
+	// maxOutput is Server.MaxOutputBuffer: above zero, flush closes the
+	// connection once more than this many bytes wait to be sent.
+	maxOutput int
 
 	// closing is set by Close: the server sends the replies written so far
 	// and then closes the connection.

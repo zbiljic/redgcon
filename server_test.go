@@ -346,6 +346,43 @@ func TestServerQuitSlowReader(t *testing.T) {
 	}
 }
 
+// TestServerOutputLimit checks that a client that doesn't read its replies
+// is closed once more than MaxOutputBuffer bytes of them are queued, also
+// when it asked to close with QUIT and the server would otherwise wait for
+// it to read them, and that a client reading its replies is not.
+func TestServerOutputLimit(t *testing.T) {
+	cc := newClosedConns()
+	addr := serve(t, &Server{Closed: cc.closed, MaxOutputBuffer: 1 << 20})
+	if err := cc.wait(t); err != nil { // serve's check
+		t.Fatal(err)
+	}
+	// An 8 MiB reply is more than any default socket buffer takes.
+	big := "BIG " + strconv.Itoa(8<<20) + "\r\n"
+	for _, tt := range []struct{ name, req string }{
+		{"no read", big},
+		{"quit", big + "QUIT\r\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("gnet's writes on Windows wait for the socket instead of queueing")
+			}
+			c := dial(t, "unix", addr)
+			send(t, c, tt.req)
+			// Closed is called without the client reading.
+			if err := cc.wait(t); !errors.Is(err, ErrOutputLimit) {
+				t.Fatalf("Closed got %v, want ErrOutputLimit", err)
+			}
+		})
+	}
+	t.Run("under limit", func(t *testing.T) {
+		c := dial(t, "unix", addr)
+		send(t, c, strings.Repeat("PING\r\n", 100))
+		expect(t, c, strings.Repeat("+PONG\r\n", 100))
+		send(t, c, "PING\r\n")
+		expect(t, c, "+PONG\r\n")
+	})
+}
+
 func TestServerClientClose(t *testing.T) {
 	cc := newClosedConns()
 	addr := serve(t, &Server{Closed: cc.closed})

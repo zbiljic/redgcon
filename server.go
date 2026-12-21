@@ -29,6 +29,11 @@ const DefaultAddr = ":6379"
 // [Server.Shutdown].
 var ErrServerClosed = errors.New("redgcon: server closed")
 
+// ErrOutputLimit is what [Server.Closed] receives for a connection that the
+// server closed because more than [Server.MaxOutputBuffer] bytes of its
+// replies were waiting to be sent.
+var ErrOutputLimit = errors.New("redgcon: output buffer limit exceeded")
+
 // The server sends replies once it has handled every command in a read, or
 // sooner once flushSize bytes of them are waiting. After sending, it keeps
 // a reply buffer of up to keptReplyCap bytes for the next read and drops
@@ -73,8 +78,9 @@ type Server struct {
 
 	// Closed, if set, is called when a connection that Accept let in has
 	// closed. err is nil when the client or the server closed it normally,
-	// a *resp.ProtocolError when the client sent a malformed request, and
-	// the network error otherwise.
+	// a *resp.ProtocolError when the client sent a malformed request,
+	// [ErrOutputLimit] when the client didn't read its replies fast enough
+	// to stay under MaxOutputBuffer, and the network error otherwise.
 	Closed func(conn *Conn, err error)
 
 	// MaxArgs, MaxBulkLen and MaxInlineLen limit the size of a request, as
@@ -83,6 +89,18 @@ type Server struct {
 	MaxArgs      int
 	MaxBulkLen   int
 	MaxInlineLen int
+
+	// MaxOutputBuffer, if above zero, is the most bytes of replies that
+	// may wait to be sent on a connection: the server closes a connection
+	// whose client doesn't read fast enough to stay under it, as Redis's
+	// client-output-buffer-limit hard limit does, and drops the replies
+	// the socket doesn't take as it closes. It counts only what the socket
+	// didn't take, so a single reply, or the replies to the requests
+	// pipelined in one read, larger than the limit can close the
+	// connection even if the client reads. Zero means no limit, Redis's
+	// default for ordinary clients. On Windows, where gnet's writes wait
+	// for the socket instead of queueing replies, the limit has no effect.
+	MaxOutputBuffer int
 
 	// Multicore runs one event loop per CPU. Otherwise the server runs one
 	// loop, so handlers never run at the same time, as in Redis.
@@ -300,6 +318,7 @@ func (e *events) OnOpen(gc gnet.Conn) ([]byte, gnet.Action) {
 			MaxBulkLen:   s.MaxBulkLen,
 			MaxInlineLen: s.MaxInlineLen,
 		},
+		maxOutput: s.MaxOutputBuffer,
 	}
 	gc.SetContext(c)
 	if s.Accept != nil && !s.Accept(c) {
@@ -439,7 +458,8 @@ func (e *events) closeWhenSent(gc gnet.Conn) gnet.Action {
 }
 
 // flush sends the replies written so far. gnet closes the connection when
-// the write fails.
+// the write fails. It returns ErrOutputLimit, and sets c.err to it, when
+// more than c.maxOutput bytes are left waiting to be sent.
 func (c *Conn) flush() error {
 	b := c.w.Bytes()
 	if len(b) == 0 {
@@ -450,5 +470,9 @@ func (c *Conn) flush() error {
 		b = nil
 	}
 	c.w.Reset(b[:0])
+	if err == nil && c.maxOutput > 0 && c.gc.OutboundBuffered() > c.maxOutput {
+		c.err = ErrOutputLimit
+		return ErrOutputLimit
+	}
 	return err
 }

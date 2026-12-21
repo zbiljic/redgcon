@@ -2,6 +2,7 @@ package redgcon
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -146,6 +147,39 @@ func TestOnTrafficWriteError(t *testing.T) {
 		if a := f.receive(e, req); a != gnet.Close {
 			t.Errorf("%q: action %v, want Close", req, a)
 		}
+	}
+}
+
+// TestOnTrafficOutputLimit checks that a connection closes with
+// ErrOutputLimit once more than MaxOutputBuffer bytes wait to be sent,
+// also one that is closing and would otherwise wait for them to be sent,
+// and never when the limit is zero.
+func TestOnTrafficOutputLimit(t *testing.T) {
+	tests := []struct {
+		name, req string
+		max       int
+		outbound  int
+		action    gnet.Action
+		err       error
+	}{
+		{"over", "PING\r\n", 100, 101, gnet.Close, ErrOutputLimit},
+		{"at", "PING\r\n", 100, 100, gnet.None, nil},
+		{"no limit", "PING\r\n", 0, 1 << 30, gnet.None, nil},
+		{"quit", "QUIT\r\n", 100, 101, gnet.Close, ErrOutputLimit},
+		{"protocol error", "*1\r\n$x\r\n", 100, 101, gnet.Close, ErrOutputLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, f := open(t, &Server{MaxOutputBuffer: tt.max})
+			c := f.ctx.(*Conn)
+			f.outbound = tt.outbound
+			if a := f.receive(e, tt.req); a != tt.action {
+				t.Fatalf("action %v, want %v", a, tt.action)
+			}
+			if !errors.Is(c.err, tt.err) {
+				t.Fatalf("err %v, want %v", c.err, tt.err)
+			}
+		})
 	}
 }
 
