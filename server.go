@@ -18,6 +18,7 @@ import (
 
 	"github.com/panjf2000/gnet/v2"
 
+	"github.com/zbiljic/redgcon/keyspace"
 	"github.com/zbiljic/redgcon/resp"
 )
 
@@ -38,6 +39,15 @@ const (
 	keptReplyCap = 64 << 10
 )
 
+// Every expireInterval, the server removes up to expireBatch expired keys
+// that no command has looked up. When a quarter of those it looks at have
+// expired, it goes again after expireBusyInterval, as Redis does.
+const (
+	expireInterval     = 100 * time.Millisecond
+	expireBusyInterval = 10 * time.Millisecond
+	expireBatch        = 1000
+)
+
 // Server serves the Redis protocol. Set the fields before calling
 // [Server.ListenAndServe] and don't change them after.
 type Server struct {
@@ -50,6 +60,11 @@ type Server struct {
 
 	// Handler handles every command. Nil means [DefaultCommands].Serve.
 	Handler Handler
+
+	// Keyspace holds the databases the commands share, which they reach
+	// through [Conn.DB]. Nil means a new, empty one. The server removes
+	// its expired keys periodically.
+	Keyspace *keyspace.Keyspace
 
 	// Accept, if set, is called for each new connection and closes it by
 	// returning false. Replies it writes on conn, such as an error, are sent
@@ -105,6 +120,10 @@ func (s *Server) ListenAndServe() error {
 	if handler == nil {
 		handler = DefaultCommands.Serve
 	}
+	ks := s.Keyspace
+	if ks == nil {
+		ks = keyspace.New()
+	}
 	addr := protoAddr(s.Addr)
 
 	s.mu.Lock()
@@ -124,7 +143,11 @@ func (s *Server) ListenAndServe() error {
 
 	err := checkSocketPath(addr)
 	if err == nil {
-		err = gnet.Run(&events{srv: s, handler: handler}, addr, s.options()...)
+		ev := &events{srv: s, handler: handler, ks: ks}
+		err = gnet.Run(ev, addr, s.options()...)
+		// gnet keeps every engine it ran, with ev, in a package
+		// variable, so ev lets go of the server and its keyspace.
+		*ev = events{}
 	}
 
 	s.mu.Lock()
@@ -233,6 +256,7 @@ type events struct {
 	gnet.BuiltinEventEngine
 	srv     *Server
 	handler Handler
+	ks      *keyspace.Keyspace
 
 	// draining holds the connections that are closing but still have
 	// replies queued, which OnTick wakes to check on.
@@ -251,15 +275,18 @@ func (e *events) OnBoot(eng gnet.Engine) gnet.Action {
 	return gnet.None
 }
 
-// OnTick wakes the connections that are waiting for their replies to be
-// sent before closing, on gnet's ticker goroutine.
+// OnTick removes expired keys and wakes the connections that are waiting
+// for their replies to be sent before closing, on gnet's ticker goroutine.
 func (e *events) OnTick() (time.Duration, gnet.Action) {
 	e.mu.Lock()
 	for gc := range e.draining {
 		_ = gc.Wake(nil)
 	}
 	e.mu.Unlock()
-	return 100 * time.Millisecond, gnet.None
+	if e.ks.RemoveExpired(expireBatch) >= expireBatch/4 {
+		return expireBusyInterval, gnet.None
+	}
+	return expireInterval, gnet.None
 }
 
 func (e *events) OnOpen(gc gnet.Conn) ([]byte, gnet.Action) {
@@ -267,6 +294,7 @@ func (e *events) OnOpen(gc gnet.Conn) ([]byte, gnet.Action) {
 	c := &Conn{
 		gc: gc,
 		id: s.nextID.Add(1),
+		ks: e.ks,
 		parser: resp.Parser{
 			MaxArgs:      s.MaxArgs,
 			MaxBulkLen:   s.MaxBulkLen,

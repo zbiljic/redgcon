@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/panjf2000/gnet/v2"
+
+	"github.com/zbiljic/redgcon/keyspace"
 )
 
 // fakeConn is the part of a gnet.Conn that OnTraffic uses. in holds the
@@ -285,6 +287,7 @@ func TestOnTrafficClose(t *testing.T) {
 // it after they are sent.
 func TestOnTrafficCloseQueued(t *testing.T) {
 	e, f := open(t, &Server{})
+	e.ks = keyspace.New()
 	f.outbound = 1
 	if a := f.receive(e, "QUIT\r\n"); a != gnet.None {
 		t.Fatalf("action %v with replies queued, want None", a)

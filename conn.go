@@ -1,10 +1,12 @@
 package redgcon
 
 import (
+	"errors"
 	"net"
 
 	"github.com/panjf2000/gnet/v2"
 
+	"github.com/zbiljic/redgcon/keyspace"
 	"github.com/zbiljic/redgcon/resp"
 )
 
@@ -36,6 +38,14 @@ type Conn struct {
 	ctx    any
 	id     uint64
 	name   string
+
+	// ks is the server's keyspace, and db the view of database dbIndex
+	// that the command table locks for each command. keyPos holds the key
+	// positions a Command's Keys returns.
+	ks      *keyspace.Keyspace
+	dbIndex int
+	db      keyspace.DB
+	keyPos  []int
 
 	// need, if above zero, is the size of a request that is still
 	// arriving, from resp.Parser.Need: the server waits until it has that
@@ -72,6 +82,26 @@ func (c *Conn) Name() string { return c.name }
 
 // SetName sets the connection's name, as CLIENT SETNAME does.
 func (c *Conn) SetName(name string) { c.name = name }
+
+// DB returns the connection's selected database, as the running command
+// sees it: with the keys it declares locked. A command may use only those
+// keys; see [keyspace.DB]. Only a [Commands] table locks keys, so a plain
+// [Handler] can't use it.
+func (c *Conn) DB() *keyspace.DB { return &c.db }
+
+// errDBIndex is Redis's reply to SELECT with a database that doesn't exist.
+var errDBIndex = errors.New("ERR DB index is out of range")
+
+// Select selects the database that the connection's next commands use, as
+// SELECT does. It returns an error, which is Redis's reply, if index isn't
+// from 0 to [keyspace.Databases]-1.
+func (c *Conn) Select(index int) error {
+	if index < 0 || index >= keyspace.Databases {
+		return errDBIndex
+	}
+	c.dbIndex = index
+	return nil
+}
 
 // RemoteAddr returns the client's address.
 func (c *Conn) RemoteAddr() net.Addr { return c.gc.RemoteAddr() }

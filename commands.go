@@ -32,13 +32,27 @@ type Command struct {
 	// without keys.
 	FirstKey, LastKey, KeyStep int
 
+	// Keys, if set, finds the keys of a command whose keys aren't at fixed
+	// positions, such as one that takes a count of keys: it appends the
+	// positions of the keys in args to pos and returns it. It takes the
+	// place of FirstKey, LastKey and KeyStep in locking keys and in
+	// COMMAND GETKEYS, and COMMAND INFO adds the movablekeys flag. Those
+	// fields still describe the keys COMMAND INFO reports.
+	Keys func(args [][]byte, pos []int) []int
+
+	// AllKeys says that the command may use every key in the database,
+	// as KEYS and FLUSHDB do, so the table locks them all while it runs.
+	AllKeys bool
+
 	// Summary, Since, Group and Complexity document the command for
 	// COMMAND DOCS, which leaves out the empty ones. Group is the family it
 	// belongs to, such as "string" or "generic".
 	Summary, Since, Group, Complexity string
 
 	// Handler runs the command. It is called only with an argument count
-	// that Arity allows.
+	// that Arity allows, and with the keys the command declares, through
+	// FirstKey, LastKey and KeyStep, Keys or AllKeys, locked in the
+	// connection's [Conn.DB].
 	Handler Handler
 }
 
@@ -91,6 +105,7 @@ type Commands struct {
 type entry struct {
 	Command
 	arityErr string
+	hasKeys  bool // the command declares keys, which the table locks
 }
 
 // DefaultCommands is the table [Register] adds to, and the one a [Server]
@@ -158,6 +173,7 @@ func (t *Commands) insert(cmd Command) {
 	e := &entry{
 		Command:  cmd,
 		arityErr: "ERR wrong number of arguments for '" + cmd.Name + "' command",
+		hasKeys:  cmd.FirstKey > 0 || cmd.Keys != nil || cmd.AllKeys,
 	}
 	t.byName[cmd.Name] = e
 	i, _ := slices.BinarySearchFunc(t.sorted, cmd.Name, func(e *entry, name string) int {
@@ -204,7 +220,9 @@ func validate(cmd Command) error {
 
 // Serve runs the command that args names, after checking that the table
 // has it and that Arity allows the number of arguments; otherwise it
-// replies with an error, as Redis does.
+// replies with an error, as Redis does. While the command runs, the keys it
+// declares are locked in the connection's database, if the connection has
+// a keyspace.
 //
 //noalloc:root
 func (t *Commands) Serve(conn *Conn, args [][]byte) {
@@ -221,8 +239,37 @@ func (t *Commands) Serve(conn *Conn, args [][]byte) {
 		conn.WriteError(e.arityErr)
 		return
 	}
-	// Each command's handler is checked on its own, if it is a root.
+	if conn.ks == nil {
+		// Each command's handler is checked on its own, if it is a root.
+		e.Handler(conn, args)
+		return
+	}
+	// A command that declares no keys still sees the selected database.
+	db := &conn.db
+	db.Begin(conn.ks, conn.dbIndex)
+	if !e.hasKeys {
+		e.Handler(conn, args)
+		return
+	}
+	switch {
+	case e.AllKeys:
+		db.DeclareAll()
+	case e.Keys != nil:
+		conn.keyPos = e.Keys(args, conn.keyPos[:0]) //noalloc:exempt growth: the positions are kept for the next command
+		for _, i := range conn.keyPos {
+			if 0 < i && i < len(args) {
+				db.Declare(args[i])
+			}
+		}
+	default:
+		first, last, step := e.keys(len(args))
+		for i := first; i <= last; i += step {
+			db.Declare(args[i])
+		}
+	}
+	db.Lock()
 	e.Handler(conn, args)
+	db.Unlock()
 }
 
 // lookup returns the command named name, in any case, or nil.

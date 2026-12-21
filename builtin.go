@@ -123,11 +123,18 @@ func writeInfo(conn *Conn, e *entry) {
 	conn.WriteArray(10)
 	conn.WriteBulkString(e.Name)
 	conn.WriteInt(e.Arity)
-	conn.WriteSet(bits.OnesCount32(uint32(e.Flags)))
+	n := bits.OnesCount32(uint32(e.Flags))
+	if e.Keys != nil {
+		n++
+	}
+	conn.WriteSet(n)
 	for i, name := range flagNames {
 		if e.Flags&(1<<i) != 0 {
 			conn.WriteString(name)
 		}
+	}
+	if e.Keys != nil {
+		conn.WriteString("movablekeys")
 	}
 	conn.WriteInt(e.FirstKey)
 	conn.WriteInt(e.LastKey)
@@ -198,6 +205,27 @@ func (t *Commands) commandGetKeys(conn *Conn, args [][]byte) {
 		return
 	case !e.arityOK(len(args)):
 		conn.WriteError("ERR Invalid number of arguments specified for command")
+		return
+	}
+	if e.Keys != nil {
+		pos := e.Keys(args, conn.keyPos[:0]) //noalloc:exempt growth: the positions are kept for the next command
+		conn.keyPos = pos
+		n := 0
+		for _, i := range pos {
+			if 0 < i && i < len(args) {
+				n++
+			}
+		}
+		if n == 0 {
+			conn.WriteError("ERR The command has no key arguments")
+			return
+		}
+		conn.WriteArray(n)
+		for _, i := range pos {
+			if 0 < i && i < len(args) {
+				conn.WriteBulk(args[i])
+			}
+		}
 		return
 	}
 	first, last, step := e.keys(len(args))
