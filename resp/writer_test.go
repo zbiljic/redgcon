@@ -23,6 +23,19 @@ func TestWriter(t *testing.T) {
 			"error long crlf", func(w *Writer) { w.WriteError("ERR a long message\r\nwith\nbreaks\r") },
 			"-ERR a long message  with breaks \r\n", "",
 		},
+		{"string control bytes", func(w *Writer) { w.WriteString("a\tb\x00c\v") }, "+a\tb\x00c\v\r\n", ""},
+		{
+			"error long control bytes", func(w *Writer) { w.WriteError("ERR a long message\twith\x00nul\v") },
+			"-ERR a long message\twith\x00nul\v\r\n", "",
+		},
+		{
+			"error long control bytes and cr", func(w *Writer) { w.WriteError("ERR a long message\t\x00\r") },
+			"-ERR a long message\t\x00 \r\n", "",
+		},
+		{"error long cr first", func(w *Writer) { w.WriteError("\rERR a long message") }, "- ERR a long message\r\n", ""},
+		{"error long lf first", func(w *Writer) { w.WriteError("\nERR a long message") }, "- ERR a long message\r\n", ""},
+		{"error long cr only", func(w *Writer) { w.WriteError("ERR a long message\rhere") }, "-ERR a long message here\r\n", ""},
+		{"error long lf only", func(w *Writer) { w.WriteError("ERR a long message\nhere") }, "-ERR a long message here\r\n", ""},
 		{"int", func(w *Writer) { w.WriteInt(42) }, ":42\r\n", ""},
 		{"int negative", func(w *Writer) { w.WriteInt(-7) }, ":-7\r\n", ""},
 		{"int64 min", func(w *Writer) { w.WriteInt64(math.MinInt64) }, ":-9223372036854775808\r\n", ""},
@@ -47,7 +60,9 @@ func TestWriter(t *testing.T) {
 			"map max int", func(w *Writer) { w.WriteMap(math.MaxInt) },
 			"*" + strconv.FormatUint(2*uint64(math.MaxInt), 10) + "\r\n", "%" + strconv.Itoa(math.MaxInt) + "\r\n",
 		},
+		{"map empty", func(w *Writer) { w.WriteMap(0) }, "*0\r\n", "%0\r\n"},
 		{"set", func(w *Writer) { w.WriteSet(3) }, "*3\r\n", "~3\r\n"},
+		{"set empty", func(w *Writer) { w.WriteSet(0) }, "*0\r\n", "~0\r\n"},
 		{"set negative", func(w *Writer) { w.WriteSet(-1) }, "*-1\r\n", "_\r\n"},
 		{"push", func(w *Writer) { w.WritePush(3) }, "*3\r\n", ">3\r\n"},
 		{"double", func(w *Writer) { w.WriteDouble(1.5) }, "$3\r\n1.5\r\n", ",1.5\r\n"},
@@ -59,6 +74,16 @@ func TestWriter(t *testing.T) {
 		{"double inf", func(w *Writer) { w.WriteDouble(math.Inf(1)) }, "$3\r\ninf\r\n", ",inf\r\n"},
 		{"double -inf", func(w *Writer) { w.WriteDouble(math.Inf(-1)) }, "$4\r\n-inf\r\n", ",-inf\r\n"},
 		{"double nan", func(w *Writer) { w.WriteDouble(math.NaN()) }, "$3\r\nnan\r\n", ",nan\r\n"},
+		{
+			"double max", func(w *Writer) { w.WriteDouble(math.MaxFloat64) },
+			"$23\r\n1.7976931348623157e+308\r\n", ",1.7976931348623157e+308\r\n",
+		},
+		{
+			"double -max", func(w *Writer) { w.WriteDouble(-math.MaxFloat64) },
+			"$24\r\n-1.7976931348623157e+308\r\n", ",-1.7976931348623157e+308\r\n",
+		},
+		{"double negative zero", func(w *Writer) { w.WriteDouble(math.Copysign(0, -1)) }, "$2\r\n-0\r\n", ",-0\r\n"},
+		{"double smallest fixed", func(w *Writer) { w.WriteDouble(1e-6) }, "$8\r\n0.000001\r\n", ",0.000001\r\n"},
 		{
 			"double longest", func(w *Writer) { w.WriteDouble(-1.2345678901234567e-6) },
 			"$25\r\n-0.0000012345678901234567\r\n", ",-0.0000012345678901234567\r\n",
@@ -75,6 +100,14 @@ func TestWriter(t *testing.T) {
 		},
 		{
 			"verbatim bad format", func(w *Writer) { w.WriteVerbatim("markdown", []byte("# hi")) },
+			"$4\r\n# hi\r\n", "=8\r\ntxt:# hi\r\n",
+		},
+		{
+			"verbatim markdown", func(w *Writer) { w.WriteVerbatim("mkd", []byte("# hi")) },
+			"$4\r\n# hi\r\n", "=8\r\nmkd:# hi\r\n",
+		},
+		{
+			"verbatim short format", func(w *Writer) { w.WriteVerbatim("md", []byte("# hi")) },
 			"$4\r\n# hi\r\n", "=8\r\ntxt:# hi\r\n",
 		},
 		{"raw", func(w *Writer) { w.WriteRaw([]byte("+PONG\r\n")) }, "+PONG\r\n", ""},
@@ -97,7 +130,7 @@ func TestWriter(t *testing.T) {
 			for _, c := range []struct {
 				proto Protocol
 				want  string
-			}{{RESP2, tt.resp2}, {RESP3, tt.resp3}, {0, tt.resp2}} {
+			}{{RESP2, tt.resp2}, {RESP3, tt.resp3}, {0, tt.resp2}, {7, tt.resp2}} {
 				w := NewWriter([]byte("prefix"), c.proto)
 				tt.write(w)
 				if got := string(w.Bytes()); got != "prefix"+c.want {
@@ -150,6 +183,10 @@ func TestWriterSpareCapacity(t *testing.T) {
 }
 
 func TestWriterProtocol(t *testing.T) {
+	// The values are the protocol versions clients send in HELLO.
+	if RESP2 != 2 || RESP3 != 3 {
+		t.Fatalf("RESP2 is %d and RESP3 is %d, want 2 and 3", RESP2, RESP3)
+	}
 	var w Writer
 	if w.Protocol() != RESP2 {
 		t.Fatalf("zero Writer protocol %d, want RESP2", w.Protocol())

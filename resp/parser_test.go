@@ -75,6 +75,32 @@ func TestParserNext(t *testing.T) {
 		{"inline vertical tab after quote", "ECHO \"a\"\vb\n", [][]string{{"ECHO", "a", "b"}}, ""},
 		{"inline nul is data", "ECHO a\x00b\n", [][]string{{"ECHO", "a\x00b"}}, ""},
 		{"two digit length", "*1\r\n$10\r\n0123456789\r\n", [][]string{{"0123456789"}}, ""},
+		{
+			"two digit lengths", "*2\r\n$12\r\n0123456789ab\r\n$21\r\n0123456789abcdefghijk\r\n",
+			[][]string{{"0123456789ab", "0123456789abcdefghijk"}},
+			"",
+		},
+		{"partial negative count", "*-", nil, "*-"},
+		{
+			"inline hex digits", `ECHO "\x4a\x4F\xA0\xff\x0a\x39\xaf\x2B"` + "\n",
+			[][]string{{"ECHO", "JO\xa0\xff\n9\xaf+"}},
+			"",
+		},
+		{
+			"inline not hex digits", `ECHO "\x/0\x:0\x` + "`" + `0\xg0\x@0\xG0\x4g\xg4"` + "\n",
+			[][]string{{"ECHO", "x/0x:0x`0xg0x@0xG0x4gxg4"}},
+			"",
+		},
+		{"inline escapes", `ECHO "\n\r\t\b\a\q"` + "\n", [][]string{{"ECHO", "\n\r\t\b\aq"}}, ""},
+		{
+			"inline hex needs backslash x", `ECHO "ax41Ax41" 'a\x41' "\a41\y41"` + "\n",
+			[][]string{{"ECHO", "ax41Ax41", `a\x41`, "\a41y41"}},
+			"",
+		},
+		{"inline single quotes keep backslash", `ECHO 'A' 'z' 'a\"b'` + "\n", [][]string{{"ECHO", "A", "z", `a\"b`}}, ""},
+		{"inline cr separates", "ECHO a\rb\n", [][]string{{"ECHO", "a", "b"}}, ""},
+		{"inline control byte is data", "\x01a\n", [][]string{{"\x01a"}}, ""},
+		{"inline high byte is data", "\xff\n", [][]string{{"\xff"}}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,6 +156,74 @@ func TestParserErrors(t *testing.T) {
 		{"bulk length max int", Parser{MaxBulkLen: math.MaxInt}, "*1\r\n$" + strconv.Itoa(math.MaxInt) + "\r\n", ""},
 		{"bulk length overflow", Parser{MaxBulkLen: math.MaxInt}, "*1\r\n$" + overMaxInt + "\r\n", ErrInvalidBulkLength.Error()},
 		{"bulk length wraps", Parser{MaxBulkLen: math.MaxInt}, "*1\r\n$18446744073709551617\r\na\r\n", ErrInvalidBulkLength.Error()},
+
+		// Bytes near the expected ones, where a one- or two-digit shortcut
+		// could let them through.
+		{"count byte before cr", Parser{}, "*1x\n", ErrInvalidMultibulkLength.Error()},
+		{"count nul before lf", Parser{}, "*1\x00\n", ErrInvalidMultibulkLength.Error()},
+		{"count cr then nul", Parser{}, "*1\r\x00", ErrInvalidMultibulkLength.Error()},
+		{"count two digits nul", Parser{}, "*12\x00\n", ErrInvalidMultibulkLength.Error()},
+		{"count two digits cr then nul", Parser{}, "*12\r\x00", ErrInvalidMultibulkLength.Error()},
+		{"count plus sign", Parser{}, "*+1\r\n", ErrInvalidMultibulkLength.Error()},
+		{"count partial leading zero", Parser{}, "*01", ErrInvalidMultibulkLength.Error()},
+		{"expected dollar got colon", Parser{}, "*1\r\n:1\r\na\r\n", "Protocol error: expected '$', got ':'"},
+		{"expected dollar got hash", Parser{}, "*1\r\n#1\r\na\r\n", "Protocol error: expected '$', got '#'"},
+		{"expected dollar two digits", Parser{}, "*1\r\n:10\r\n0123456789\r\n", "Protocol error: expected '$', got ':'"},
+		{"expected dollar two digits hash", Parser{}, "*1\r\n#10\r\n0123456789\r\n", "Protocol error: expected '$', got '#'"},
+		{"expected dollar got tab", Parser{}, "*1\r\n\t", "Protocol error: expected '$', got '\t'"},
+		{"expected dollar got nul", Parser{}, "*1\r\n\x00", "Protocol error: expected '$', got '\x00'"},
+		{"expected dollar got 0xff", Parser{}, "*1\r\n\xff", "Protocol error: expected '$', got '\xff'"},
+		{"bulk byte before cr", Parser{}, "*1\r\n$1x\na\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk nul before lf", Parser{}, "*1\r\n$1\x00\na\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk cr then byte", Parser{}, "*1\r\n$1\rxa\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk cr then nul", Parser{}, "*1\r\n$1\r\x00a\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk lf without cr", Parser{}, "*1\r\n$12\nx\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits byte before cr", Parser{}, "*1\r\n$10x\n0123456789\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits nul before lf", Parser{}, "*1\r\n$10\x00\n0123456789\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits cr then byte", Parser{}, "*1\r\n$10\rx0123456789\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits cr then nul", Parser{}, "*1\r\n$10\r\x000123456789\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits colon", Parser{}, "*1\r\n$:0\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits high byte", Parser{}, "*1\r\n$\xcf0\r\n", ErrInvalidBulkLength.Error()},
+		{"bulk two digits second not digit", Parser{}, "*1\r\n$1x\r\n", ErrInvalidBulkLength.Error()},
+		{
+			"bulk two digits after cr data",
+			Parser{},
+			"*2\r\n$1\r\n\r\r\n$10x\n0123456789\r\n",
+			ErrInvalidBulkLength.Error(),
+		},
+		{"bulk cr then wrong byte", Parser{}, "*1\r\n$1\r\na\rx", ErrInvalidBulkEnd.Error()},
+		{"bulk cr then nul end", Parser{}, "*1\r\n$1\r\na\r\x00", ErrInvalidBulkEnd.Error()},
+		{"bulk wrong byte then lf", Parser{}, "*1\r\n$1\r\nax\n", ErrInvalidBulkEnd.Error()},
+		{"bulk nul then lf", Parser{}, "*1\r\n$1\r\na\x00\n", ErrInvalidBulkEnd.Error()},
+
+		// Limits of more than one digit, and at and below the limit.
+		{"count below two digit limit", Parser{MaxArgs: 12}, arrayOf(10), ""},
+		{"count at two digit limit", Parser{MaxArgs: 12}, arrayOf(12), ""},
+		{"count over two digit limit", Parser{MaxArgs: 12}, arrayOf(13), ErrInvalidMultibulkLength.Error()},
+		{"partial count over limit", Parser{MaxArgs: 12}, "*13", ErrInvalidMultibulkLength.Error()},
+		{"inline partial over limit", Parser{MaxInlineLen: 8}, "ECHO 1234", ErrInlineTooBig.Error()},
+		{"inline newline at limit", Parser{MaxInlineLen: 8}, "ECHO 123\n", ErrInlineTooBig.Error()},
+
+		// Limits below 1 mean the default, and 1 is a limit.
+		{"max args negative", Parser{MaxArgs: -1}, arrayOf(3), ""},
+		{"max args one", Parser{MaxArgs: 1}, "*2\r\n", ErrInvalidMultibulkLength.Error()},
+		{"max bulk negative", Parser{MaxBulkLen: -1}, "*1\r\n$4\r\nPING\r\n", ""},
+		{"max bulk one", Parser{MaxBulkLen: 1}, "*1\r\n$2\r\nab\r\n", ErrInvalidBulkLength.Error()},
+		{"max inline negative", Parser{MaxInlineLen: -1}, "PING\n", ""},
+		{"max inline one", Parser{MaxInlineLen: 1}, "a\n", ErrInlineTooBig.Error()},
+
+		// The defaults are Redis's.
+		{"default max args", Parser{}, "*1048576\r\n", ""},
+		{"over default max args", Parser{}, "*1048577\r\n", ErrInvalidMultibulkLength.Error()},
+		{"default max bulk", Parser{}, "*1\r\n$536870912\r\n", ""},
+		{"over default max bulk", Parser{}, "*1\r\n$536870913\r\n", ErrInvalidBulkLength.Error()},
+		{"default max inline", Parser{}, strings.Repeat("a", 65535) + "\n", ""},
+		{"over default max inline", Parser{}, strings.Repeat("a", 65536) + "\n", ErrInlineTooBig.Error()},
+
+		{"unclosed escaped double quote", Parser{}, `ECHO "a\"` + "\n", ErrUnbalancedQuotes.Error()},
+		{"unclosed short hex escape", Parser{}, `ECHO "\x4` + "\n", ErrUnbalancedQuotes.Error()},
+		{"single quote trailing backslash", Parser{}, `ECHO 'abc\` + "\r\n", ErrUnbalancedQuotes.Error()},
+		{"unclosed escaped single quote", Parser{}, `ECHO 'a\'` + "\n", ErrUnbalancedQuotes.Error()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,6 +239,15 @@ func TestParserErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// arrayOf returns an array request of n one-byte arguments.
+func arrayOf(n int) string {
+	args := make([][]byte, n)
+	for i := range args {
+		args[i] = []byte("a")
+	}
+	return string(appendArray(nil, args))
 }
 
 // overMaxInt is math.MaxInt+1 in decimal.
@@ -319,6 +422,59 @@ func TestParserShrinksArgs(t *testing.T) {
 	}
 	if cap(p.args) > keptArgs {
 		t.Fatalf("after %d small requests the parser keeps room for %d arguments", shrinkAfter, cap(p.args))
+	}
+}
+
+// TestParserShrinkLimits checks the limits Parser documents, as numbers
+// rather than through the constants: it keeps room for 1024 arguments, and
+// drops a larger slice once 64 requests in a row have used less than half of
+// it.
+func TestParserShrinkLimits(t *testing.T) {
+	small := []byte("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+	run := func(capacity int, in []byte, requests int) *Parser {
+		t.Helper()
+		p := &Parser{args: make([][]byte, 0, capacity)}
+		for range requests {
+			if _, _, err := p.Next(in); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	if p := run(1024, small, 1000); cap(p.args) != 1024 {
+		t.Fatalf("room for 1024 arguments: cap %d after small requests, want it kept", cap(p.args))
+	}
+	if p := run(1025, small, 63); cap(p.args) != 1025 {
+		t.Fatalf("room for 1025 arguments: cap %d after 63 small requests, want it kept", cap(p.args))
+	}
+	p := run(1025, small, 64)
+	if p.args != nil {
+		t.Fatalf("room for 1025 arguments: cap %d after 64 small requests, want it dropped", cap(p.args))
+	}
+	// Nothing must remain to clear after the drop.
+	if args, _, err := p.Next([]byte("\r\n")); err != nil || args != nil {
+		t.Fatalf("blank line after the drop: got %q, %v", args, err)
+	}
+	if p := run(2000, []byte(arrayOf(1000)), 64); cap(p.args) != 2000 {
+		t.Fatalf("half used: cap %d, want 2000 kept", cap(p.args))
+	}
+	if p := run(2000, []byte(arrayOf(999)), 64); p.args != nil {
+		t.Fatalf("less than half used: cap %d, want it dropped", cap(p.args))
+	}
+}
+
+// TestParserAfterError checks that a Parser that returned an error parses
+// what comes next, even though a server closes the connection instead.
+func TestParserAfterError(t *testing.T) {
+	var p Parser
+	if _, _, err := p.Next([]byte("*1\r\n$x\r\n")); err == nil {
+		t.Fatal("no error for a bad bulk length")
+	}
+	if args, n, err := p.Next([]byte("\r\n")); err != nil || args != nil || n != 2 {
+		t.Fatalf("blank line after an error: got %q, %d bytes, %v", args, n, err)
+	}
+	if args, n, err := p.Next([]byte("PING\r\n")); err != nil || len(args) != 1 || string(args[0]) != "PING" || n != 6 {
+		t.Fatalf("PING after an error: got %q, %d bytes, %v", args, n, err)
 	}
 }
 
