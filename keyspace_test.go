@@ -162,6 +162,39 @@ func TestCommandsUndeclaredKey(t *testing.T) {
 	}()
 }
 
+// TestCommandsPanicUnlocks checks that a command whose handler panics
+// while it holds its key's lock releases the lock: another connection can
+// then use the key.
+func TestCommandsPanicUnlocks(t *testing.T) {
+	cmds := kvCommands(t)
+	err := cmds.Add(Command{
+		Name: "boom", Arity: 2, FirstKey: 1, LastKey: 1, KeyStep: 1,
+		Handler: func(*Conn, [][]byte) { panic("boom") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks := keyspace.New()
+	func() {
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Errorf("BOOM: recovered %v", r)
+			}
+		}()
+		callOn(cmds, &Conn{ks: ks}, "BOOM", "k")
+	}()
+	done := make(chan string, 1)
+	go func() { done <- callOn(cmds, &Conn{ks: ks}, "SET", "k", "v") }()
+	select {
+	case got := <-done:
+		if got != "+OK\r\n" {
+			t.Fatalf("SET after the panic: %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SET after the panic is still waiting for the key's lock")
+	}
+}
+
 // TestCommandsLocks runs INCR on the same keys from many connections at
 // once: the table's locks keep every increment. Run it with -race.
 func TestCommandsLocks(t *testing.T) {

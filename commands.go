@@ -222,7 +222,7 @@ func validate(cmd Command) error {
 // has it and that Arity allows the number of arguments; otherwise it
 // replies with an error, as Redis does. While the command runs, the keys it
 // declares are locked in the connection's database, if the connection has
-// a keyspace.
+// a keyspace. The locks are released even if the handler panics.
 //
 //noalloc:root
 func (t *Commands) Serve(conn *Conn, args [][]byte) {
@@ -268,8 +268,10 @@ func (t *Commands) Serve(conn *Conn, args [][]byte) {
 		}
 	}
 	db.Lock()
+	// Unlock must run only after Lock: unlocking a shard that isn't locked
+	// is a fatal error, which nothing recovers.
+	defer db.Unlock()
 	e.Handler(conn, args)
-	db.Unlock()
 }
 
 // lookup returns the command named name, in any case, or nil.
