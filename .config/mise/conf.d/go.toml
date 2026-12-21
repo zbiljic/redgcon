@@ -1,10 +1,23 @@
+# The Go tasks run in the root module and in examples/goredis, a module of
+# its own so the library doesn't depend on go-redis. Add other nested
+# modules to their loops. noalloc covers only the library.
 [tasks."go:mod:tidy"]
 description = "Tidy Go module files"
-run = "go mod tidy"
+run = '''
+set -e
+for dir in . examples/goredis; do
+  (cd "$dir" && go mod tidy)
+done
+'''
 
 [tasks."go:mod:lint"]
 description = "Check that Go module files are tidy"
-run = "go mod tidy -diff"
+run = '''
+set -e
+for dir in . examples/goredis; do
+  (cd "$dir" && go mod tidy -diff)
+done
+'''
 
 [tasks."go:fmt:check"]
 description = "Check Go formatting with gofumpt"
@@ -22,19 +35,43 @@ run = "gofumpt -extra -l -w ."
 
 [tasks."go:lint"]
 description = "Lint Go source"
-run = "golangci-lint run --config=.golangci.yml"
+run = '''
+set -e
+root="$PWD"
+for dir in . examples/goredis; do
+  (cd "$dir" && golangci-lint run --config="$root/.golangci.yml")
+done
+'''
 
 [tasks."go:lint:fix"]
 description = "Lint Go source and apply automatic fixes"
-run = "golangci-lint run --config=.golangci.yml --fix"
+run = '''
+set -e
+root="$PWD"
+for dir in . examples/goredis; do
+  (cd "$dir" && golangci-lint run --config="$root/.golangci.yml" --fix)
+done
+'''
 
 [tasks."go:test"]
 description = "Run Go tests"
-run = "go test ./..."
+run = '''
+set -e
+for dir in . examples/goredis; do
+  (cd "$dir" && go test ./...)
+done
+'''
 
 [tasks."go:compile"]
 description = "Compile Go packages"
-run = "CGO_ENABLED=0 go build ./..."
+# -o /dev/null keeps go build from writing a binary into a directory that
+# holds a single main package, such as examples/goredis.
+run = '''
+set -e
+for dir in . examples/goredis; do
+  (cd "$dir" && CGO_ENABLED=0 go build -o /dev/null ./...)
+done
+'''
 
 [tasks."go:noalloc"]
 description = "Check //noalloc:root functions for heap allocations"

@@ -36,9 +36,15 @@
       "semanticCommitType": "ci"
     },
     {
-      "description": ["Update Go dependencies"],
+      "description": ["Leave the root module alone: nested modules replace it with ../.."],
       "matchManagers": ["gomod"],
-      "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"]
+      "matchPackageNames": ["github.com/zbiljic/redgcon"],
+      "enabled": false
+    },
+    {
+      "description": ["Update Go dependencies, and tidy the nested modules that replace the root one"],
+      "matchManagers": ["gomod"],
+      "postUpdateOptions": ["gomodTidyAll", "gomodUpdateImportPaths"]
     }
   ]
 }
