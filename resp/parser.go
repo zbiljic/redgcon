@@ -2,6 +2,7 @@ package resp
 
 import (
 	"bytes"
+	"math"
 	"slices"
 )
 
@@ -56,6 +57,9 @@ type Parser struct {
 	// underused counts the requests in a row that have used less than half
 	// of an args larger than keptArgs.
 	underused int
+
+	// need is what Need returns.
+	need int
 }
 
 // A Parser keeps an argument slice with room for up to keptArgs arguments.
@@ -100,6 +104,7 @@ const (
 //
 //noalloc:root
 func (p *Parser) Next(b []byte) (args [][]byte, n int, err error) {
+	p.need = 0
 	for n < len(b) {
 		var used int
 		if b[n] == '*' {
@@ -136,6 +141,21 @@ func (p *Parser) Next(b []byte) (args [][]byte, n int, err error) {
 		p.shrink(len(args))
 	}
 	return slices.Clip(args), n, nil
+}
+
+// Need returns the size in bytes of the request that the last call to
+// [Parser.Next] found incomplete, counted from the first byte Next didn't
+// consume, when Next got far enough to know it. It knows it once it has read
+// the length of the bulk string that the request ends in partway. Otherwise
+// Need returns 0: for a whole request, an error, and a request that
+// stopped elsewhere, such as in a header.
+//
+// The value is a lower bound when the request has more bulk strings after
+// that one. A server reading a large value can wait until it has buffered
+// this many bytes before it calls Next again, rather than parsing the
+// request from the start at every read.
+func (p *Parser) Need() int {
+	return p.need
 }
 
 // Reset drops the argument slice and the references it holds into earlier
@@ -241,6 +261,11 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 		}
 		if j == 0 || size > len(b)-j-2 {
 			p.args = args
+			// j+2+size can overflow only with MaxBulkLen near
+			// math.MaxInt; Need is 0 then.
+			if j != 0 && size <= math.MaxInt-2-j {
+				p.need = j + 2 + size
+			}
 			return nil, 0, nil
 		}
 		end := j + size

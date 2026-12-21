@@ -301,6 +301,69 @@ func TestParserSplit(t *testing.T) {
 	}
 }
 
+func TestParserNeed(t *testing.T) {
+	get := "*2\r\n$3\r\nGET\r\n$5\r\nhello\r\n"
+	tests := []struct {
+		name string
+		in   string
+		want int
+	}{
+		{"in the last bulk", get[:len(get)-4], len(get)},
+		{"before the last bulk's end", get[:len(get)-1], len(get)},
+		{"in the first bulk", "*2\r\n$3\r\nGE", 13},
+		{"in a bulk header", "*2\r\n$3", 0},
+		{"after the array header", "*2\r\n", 0},
+		{"in the array header", "*2", 0},
+		{"inline", "GET hel", 0},
+		{"after a blank line", "\r\n*1\r\n$4\r\nPI", 14},
+		{"long bulk", "*1\r\n$100000\r\nabc", 4 + 9 + 100000 + 2},
+		{"whole", get, 0},
+		{"whole and part", get + get[:len(get)-1], 0},
+		{"error", "*1\r\n$x\r\n", 0},
+		{"empty", "", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var p Parser
+			// A stale value from an earlier call must not survive.
+			_, _, _ = p.Next([]byte("*1\r\n$3\r\nab"))
+			_, _, _ = p.Next([]byte(tt.in))
+			if got := p.Need(); got != tt.want {
+				t.Fatalf("Need() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestParserNeedPipeline cuts the pipeline at every byte and checks Need
+// against the bytes that follow: it is more than what has arrived, and
+// once that many have, the parser gets past the bulk string it stopped in.
+// Then the request is whole, or Need grows, or it is 0 because the parser
+// stopped in the next bulk string's header.
+func TestParserNeedPipeline(t *testing.T) {
+	for k := range len(pipeline) + 1 {
+		var p Parser
+		_, rest, err := parseAll(&p, []byte(pipeline[:k]))
+		if err != nil {
+			t.Fatalf("cut %d: %v", k, err)
+		}
+		need := p.Need()
+		if need == 0 {
+			continue
+		}
+		start := k - len(rest)
+		if need <= len(rest) || start+need > len(pipeline) {
+			t.Fatalf("cut %d: Need() = %d with %d bytes of the request here and %d in all",
+				k, need, len(rest), len(pipeline)-start)
+		}
+		var q Parser
+		args, _, err := q.Next([]byte(pipeline[start : start+need]))
+		if next := q.Need(); err != nil || len(args) == 0 && next != 0 && next <= need {
+			t.Fatalf("cut %d: with Need() = %d bytes: %q, Need() = %d, %v", k, need, args, q.Need(), err)
+		}
+	}
+}
+
 // TestParserByteAtATime feeds the pipeline one byte per read.
 func TestParserByteAtATime(t *testing.T) {
 	var p Parser
@@ -562,7 +625,13 @@ func FuzzParser(f *testing.F) {
 			}
 			if len(args) == 0 {
 				b = b[n:]
+				if need := p.Need(); need != 0 && need <= len(b) {
+					t.Fatalf("Need() = %d with %d bytes left", need, len(b))
+				}
 				break
+			}
+			if p.Need() != 0 {
+				t.Fatalf("Need() = %d after a whole request", p.Need())
 			}
 			cmd := make([]string, len(args))
 			for i, a := range args {
