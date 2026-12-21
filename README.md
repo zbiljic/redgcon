@@ -22,6 +22,9 @@ A table of commands checks each command's number of arguments and answers
 `COMMAND` and `HELLO` from their metadata. Parsing a request, finding its
 command and encoding the reply don't allocate.
 [examples/server](examples/server) is a small in-memory server to try with
-`redis-cli` and `redis-benchmark`.
+`redis-cli` and `redis-benchmark`, and [examples/goredis](examples/goredis)
+is a [go-redis](https://github.com/redis/go-redis) client for it.
+`mise run compat` checks the server with `redis-cli` and `redis-benchmark`
+in Docker.
 
 The library is at an early stage and its API may change.
