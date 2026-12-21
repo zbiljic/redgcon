@@ -768,6 +768,39 @@ func BenchmarkParserSplit(b *testing.B) {
 	}
 }
 
+// BenchmarkParserSplitArgs measures a request of many 100-byte arguments
+// that arrives in 64 KiB reads. The time per byte stays flat as the request
+// grows only if each read costs work in proportion to the bytes it added.
+func BenchmarkParserSplitArgs(b *testing.B) {
+	for _, n := range []int{10000, 80000} {
+		b.Run("args="+strconv.Itoa(n), func(b *testing.B) {
+			in := []byte(manyArgs(n))
+			var p Parser
+			b.SetBytes(int64(len(in)))
+			b.ReportAllocs()
+			for b.Loop() {
+				for end := 64 << 10; ; end += 64 << 10 {
+					end = min(end, len(in))
+					args, _, err := p.Next(in[:end])
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(args) > 0 {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+// manyArgs returns an MSET request with n arguments of 100 bytes after the
+// name.
+func manyArgs(n int) string {
+	arg := "$100\r\n" + strings.Repeat("v", 100) + "\r\n"
+	return fmt.Sprintf("*%d\r\n$4\r\nMSET\r\n", n+1) + strings.Repeat(arg, n)
+}
+
 func mset(n int) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "*%d\r\n$4\r\nMSET\r\n", 2*n+1)

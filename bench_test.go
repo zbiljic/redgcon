@@ -63,6 +63,47 @@ func BenchmarkServer(b *testing.B) {
 	}
 }
 
+// BenchmarkServerManyArgs sends one request of many 100-byte arguments over
+// TCP to a server with one event loop and reads the reply, the number of
+// arguments. The request arrives over many reads, so the time per byte stays
+// flat as it grows only if each read costs work in proportion to the bytes
+// it added.
+func BenchmarkServerManyArgs(b *testing.B) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	s := &Server{Addr: addr, NumEventLoop: 1, Handler: func(conn *Conn, args [][]byte) {
+		conn.WriteInt(len(args))
+	}}
+	start(b, s, "tcp", addr)
+	for _, n := range []int{40000, 320000} {
+		b.Run("args="+strconv.Itoa(n), func(b *testing.B) {
+			arg := "$100\r\n" + strings.Repeat("v", 100) + "\r\n"
+			req := []byte("*" + strconv.Itoa(n+1) + "\r\n$4\r\nMSET\r\n" + strings.Repeat(arg, n))
+			want := ":" + strconv.Itoa(n+1) + "\r\n"
+			got := make([]byte, len(want))
+			c := dial(b, "tcp", addr)
+			_ = c.SetDeadline(time.Time{})
+			b.SetBytes(int64(len(req)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := c.Write(req); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.ReadFull(c, got); err != nil {
+					b.Fatal(err)
+				}
+				if string(got) != want {
+					b.Fatalf("reply %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkServerParallel runs commands over TCP from many clients at once,
 // each on its own connection, against a server with one event loop and
 // with one per CPU. Each op is one round trip of a load: a GET, a SET, or
