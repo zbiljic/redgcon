@@ -60,6 +60,17 @@ type Parser struct {
 
 	// need is what Need returns.
 	need int
+
+	// checked, when above zero, is how far the last call to Next checked
+	// a request it found incomplete, counted from the request's first
+	// byte: for an array, where the first bulk string it hasn't seen whole
+	// starts, and for an inline command, how many bytes it searched for
+	// the line's end. left is how many bulk strings of the array are still
+	// to check, and count is the array's count, or 0 for an inline command.
+	// The next call continues from there, so a request that arrives over
+	// many reads is checked once, not again from its first byte at every
+	// read.
+	checked, left, count int
 }
 
 // A Parser keeps an argument slice with room for up to keptArgs arguments.
@@ -95,6 +106,15 @@ const (
 //		// handle args
 //	}
 //
+// Next remembers how far it checked an incomplete request and continues
+// from there, so a request that arrives over many reads costs time linear
+// in its size. After a call that returns no arguments, the next call must
+// pass the same bytes that call didn't consume, possibly copied elsewhere,
+// followed by any that have arrived since. To pass other input, call
+// [Parser.Reset] first. Lowering MaxBulkLen with part of a request still to
+// come applies to the bulk strings already checked only once the request is
+// whole; call Reset to apply it at once.
+//
 // A quoted argument in an inline command, such as "a\tb", is decoded in place:
 // Next rewrites the bytes of b that the line spans. It does so only when the
 // whole line has arrived.
@@ -105,6 +125,9 @@ const (
 //noalloc:root
 func (p *Parser) Next(b []byte) (args [][]byte, n int, err error) {
 	p.need = 0
+	if p.checked > 0 && p.resume(b) {
+		return nil, 0, nil
+	}
 	for n < len(b) {
 		var used int
 		if b[n] == '*' {
@@ -159,15 +182,100 @@ func (p *Parser) Need() int {
 }
 
 // Reset drops the argument slice and the references it holds into earlier
-// input, and keeps the limits. Call it between calls to [Parser.Next], for
-// example when the connection goes idle, to free the memory of a large
-// request. It is safe with part of a request still to come, because Next
-// parses each request from its first byte; the next request allocates a new
-// slice. Like Next, it must not run at the same time as another call on the
-// Parser: an idle sweep that runs on its own goroutine, such as a timer's,
-// must hand the call to the goroutine that calls Next.
+// input, forgets how far [Parser.Next] checked an incomplete request, and
+// keeps the limits. Call it between calls to Next, for example when the
+// connection goes idle, to free the memory of a large request, or before
+// passing Next input that doesn't continue an incomplete request. With part
+// of a request still to come, the next call checks it again from its first
+// byte, and the next request allocates a new slice. Like Next, it must not
+// run at the same time as another call on the Parser: an idle sweep that
+// runs on its own goroutine, such as a timer's, must hand the call to the
+// goroutine that calls Next.
 func (p *Parser) Reset() {
 	p.args, p.filled, p.underused = nil, 0, 0
+	p.checked, p.left, p.count = 0, 0, 0
+}
+
+// resume continues checking the request that the last call to Next found
+// incomplete, if b starts with it, and forgets how far it got. It returns
+// true when the request is still incomplete, having saved how far it got
+// this time. Otherwise Next parses b from its first byte, which builds the
+// arguments, reports any error and is the authority on whether the request
+// is whole.
+//
+// The saved position is only trusted when b looks like the request it was
+// saved for: the same kind, the same count, and at least as long. Input
+// that doesn't look like it is checked from its first byte.
+func (p *Parser) resume(b []byte) bool {
+	if len(b) == 0 {
+		// Nothing to check yet: keep the position for the next call.
+		return false
+	}
+	checked, left, count := p.checked, p.left, p.count
+	p.checked, p.left, p.count = 0, 0, 0
+	if len(b) < checked || (b[0] == '*') != (count > 0) {
+		return false
+	}
+	if count == 0 {
+		// An inline command: look for its line end in the bytes that
+		// arrived since. Past MaxInlineLen, parseInline reports the error.
+		maxLen := p.MaxInlineLen
+		if maxLen <= 0 {
+			maxLen = DefaultMaxInlineLen
+		}
+		if len(b) >= maxLen || bytes.IndexByte(b[checked:], '\n') >= 0 {
+			return false
+		}
+		p.checked = len(b)
+		return true
+	}
+	// The count is checked against MaxArgs again, in case it has changed.
+	maxArgs := p.MaxArgs
+	if maxArgs <= 0 {
+		maxArgs = DefaultMaxArgs
+	}
+	if n, _, ok := parseUint(b, 1, maxArgs); !ok || n != count {
+		return false
+	}
+	return p.checkArray(b, checked, left, count)
+}
+
+// checkArray checks the last left bulk strings of an array of count that
+// starts at b[0], the first of them at b[i], without building arguments.
+// It returns true when one of them hasn't arrived whole, having saved
+// where it starts and set need as parseArray does. Otherwise the array is
+// whole or malformed, and parseArray, run next, says which.
+func (p *Parser) checkArray(b []byte, i, left, count int) bool {
+	maxBulk := p.MaxBulkLen
+	if maxBulk <= 0 {
+		maxBulk = DefaultMaxBulkLen
+	}
+	for ; left > 0; left-- {
+		if i >= len(b) {
+			p.checked, p.left, p.count = i, left, count
+			return true
+		}
+		if b[i] != '$' {
+			return false
+		}
+		size, j, ok := parseUint(b, i+1, maxBulk)
+		if !ok {
+			return false
+		}
+		if j == 0 || size > len(b)-j-2 {
+			p.checked, p.left, p.count = i, left, count
+			if j != 0 && size <= math.MaxInt-2-j {
+				p.need = j + 2 + size
+			}
+			return true
+		}
+		end := j + size
+		if b[end] != '\r' || b[end+1] != '\n' {
+			return false
+		}
+		i = end + 2
+	}
+	return false
 }
 
 // shrink drops args once shrinkAfter requests in a row, the last of them
@@ -245,6 +353,7 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 			// Keep the slice push may have grown, even for a partial
 			// request.
 			p.args = args
+			p.checked, p.left, p.count = i, count-len(args), count
 			return nil, 0, nil
 		case b[i] != '$':
 			return nil, 0, expectedBulkErrors[b[i]]
@@ -261,6 +370,7 @@ func (p *Parser) parseArray(b []byte) (args [][]byte, n int, err error) {
 		}
 		if j == 0 || size > len(b)-j-2 {
 			p.args = args
+			p.checked, p.left, p.count = i, count-len(args), count
 			// j+2+size can overflow only with MaxBulkLen near
 			// math.MaxInt; Need is 0 then.
 			if j != 0 && size <= math.MaxInt-2-j {
@@ -330,6 +440,7 @@ func (p *Parser) parseInline(b []byte) (args [][]byte, n int, err error) {
 		if len(b) >= maxLen {
 			return nil, 0, ErrInlineTooBig
 		}
+		p.checked, p.left, p.count = len(b), 0, 0
 		return nil, 0, nil
 	}
 	if nl >= maxLen {

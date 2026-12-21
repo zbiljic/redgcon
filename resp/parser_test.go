@@ -383,6 +383,148 @@ func TestParserByteAtATime(t *testing.T) {
 	}
 }
 
+// TestParserResume feeds requests as growing prefixes, as a server does
+// when they arrive over many reads, and checks that the parser continues
+// checking where it stopped: the saved position never goes back and never
+// passes the bytes that have arrived, and the result matches a whole parse.
+func TestParserResume(t *testing.T) {
+	inputs := map[string]string{
+		"array":  mset(500),
+		"inline": "SET key " + strings.Repeat("v", 20000) + "\r\n",
+	}
+	for name, in := range inputs {
+		var whole Parser
+		want, _, err := parseAll(&whole, []byte(in))
+		if err != nil || len(want) != 1 {
+			t.Fatalf("%s: whole parse: %q, %v", name, want, err)
+		}
+		for _, chunk := range []int{1, 7, 4096} {
+			var p Parser
+			var got [][]byte
+			checked := 0
+			for end := chunk; ; end += chunk {
+				end = min(end, len(in))
+				args, n, err := p.Next([]byte(in[:end]))
+				if err != nil || n != 0 && n != len(in) {
+					t.Fatalf("%s, chunk %d, end %d: %d bytes, %v", name, chunk, end, n, err)
+				}
+				if len(args) > 0 {
+					got = args
+					break
+				}
+				if end == len(in) {
+					t.Fatalf("%s, chunk %d: no arguments from the whole request", name, chunk)
+				}
+				if p.checked < checked || p.checked > end {
+					t.Fatalf("%s, chunk %d, end %d: checked %d after %d", name, chunk, end, p.checked, checked)
+				}
+				checked = p.checked
+			}
+			if p.checked != 0 {
+				t.Fatalf("%s, chunk %d: checked %d after the whole request", name, chunk, p.checked)
+			}
+			if !slices.EqualFunc(got, want[0], func(a []byte, b string) bool { return string(a) == b }) {
+				t.Fatalf("%s, chunk %d: got %d arguments, want %d", name, chunk, len(got), len(want[0]))
+			}
+		}
+	}
+}
+
+// TestParserResumeSkipsChecked checks that a resumed call doesn't read the
+// bulk strings an earlier call checked: it overwrites them with bytes that
+// aren't RESP, which a check from the first byte would report.
+func TestParserResumeSkipsChecked(t *testing.T) {
+	in := []byte(manyArgs(100))
+	var p Parser
+	if args, n, err := p.Next(in[:len(in)/2]); args != nil || n != 0 || err != nil {
+		t.Fatalf("first half: %d arguments, %d bytes, %v", len(args), n, err)
+	}
+	header := len("*101\r\n")
+	if p.checked <= header {
+		t.Fatalf("checked %d bytes, want more than the %d-byte header", p.checked, header)
+	}
+	b := bytes.Clone(in[:len(in)-1])
+	for i := header; i < p.checked; i++ {
+		b[i] = '!'
+	}
+	if args, n, err := p.Next(b); args != nil || n != 0 || err != nil {
+		t.Fatalf("resumed: %d arguments, %d bytes, %v; want to wait for the last byte", len(args), n, err)
+	}
+}
+
+// TestParserResumeError checks that a malformed bulk header is reported by
+// the call that receives it, after calls that waited for the request.
+func TestParserResumeError(t *testing.T) {
+	var p Parser
+	in := "*3\r\n$1\r\na\r\n"
+	for _, more := range []string{"", "$1\r\nb\r\n"} {
+		in += more
+		if args, n, err := p.Next([]byte(in)); args != nil || n != 0 || err != nil {
+			t.Fatalf("%q: %q, %d, %v; want to wait", in, args, n, err)
+		}
+	}
+	in += "$x\r\n"
+	if _, _, err := p.Next([]byte(in)); !errors.Is(err, ErrInvalidBulkLength) {
+		t.Fatalf("%q: %v, want %v", in, err, ErrInvalidBulkLength)
+	}
+}
+
+// TestParserResumeLimits checks that a resumed call applies limits lowered
+// since the call that saved its position.
+func TestParserResumeLimits(t *testing.T) {
+	var p Parser
+	if args, n, err := p.Next([]byte("*2\r\n$1\r\na\r\n")); args != nil || n != 0 || err != nil {
+		t.Fatalf("first part: %q, %d, %v", args, n, err)
+	}
+	p.MaxArgs = 1
+	if _, _, err := p.Next([]byte("*2\r\n$1\r\na\r\n$1000000\r\n")); !errors.Is(err, ErrInvalidMultibulkLength) {
+		t.Fatalf("MaxArgs lowered: %v, want %v", err, ErrInvalidMultibulkLength)
+	}
+	p = Parser{}
+	if args, n, err := p.Next([]byte("*2\r\n$1\r\na\r\n")); args != nil || n != 0 || err != nil {
+		t.Fatalf("first part: %q, %d, %v", args, n, err)
+	}
+	p.MaxBulkLen = 10
+	if _, _, err := p.Next([]byte("*2\r\n$1\r\na\r\n$1000000\r\n")); !errors.Is(err, ErrInvalidBulkLength) {
+		t.Fatalf("MaxBulkLen lowered: %v, want %v", err, ErrInvalidBulkLength)
+	}
+}
+
+// TestParserResumeOtherInput passes a whole request after an incomplete one
+// without Reset, against the contract, and with it: either way the parser
+// must parse the new request as if it came first.
+func TestParserResumeOtherInput(t *testing.T) {
+	part := "*2\r\n$3\r\nGET\r\n$5\r\nhel"
+	inline := "GET hel"
+	tests := []struct {
+		name, first, in string
+		want            []string
+	}{
+		{"same count", part, "*2\r\n$1\r\na\r\n$1\r\nb\r\n", []string{"a", "b"}},
+		{"same count, long", part, "*2\r\n$3\r\nSET\r\n$10\r\n0123456789\r\n", []string{"SET", "0123456789"}},
+		{"different count", part, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n", []string{"SET", "k", "v"}},
+		{"shorter", part, "*2\r\n$1\r\na\r\n$0\r\n\r\n", []string{"a", ""}},
+		{"inline after array", part, "PING\r\n", []string{"PING"}},
+		{"array after inline", inline, "*1\r\n$4\r\nPING\r\n", []string{"PING"}},
+		{"inline after inline", inline, "ECHO a\r\n", []string{"ECHO", "a"}},
+	}
+	for _, tt := range tests {
+		for _, reset := range []bool{false, true} {
+			var p Parser
+			if args, n, err := p.Next([]byte(tt.first)); args != nil || n != 0 || err != nil {
+				t.Fatalf("%s: first request: %q, %d, %v", tt.name, args, n, err)
+			}
+			if reset {
+				p.Reset()
+			}
+			got, rest, err := parseAll(&p, []byte(tt.in))
+			if err != nil || len(rest) != 0 || !equalCmds(got, [][]string{tt.want}) {
+				t.Fatalf("%s, reset %v: got %q, rest %q, %v; want %q", tt.name, reset, got, rest, err, tt.want)
+			}
+		}
+	}
+}
+
 func TestParserArgsCapped(t *testing.T) {
 	var p Parser
 	b := []byte("*2\r\n$1\r\na\r\n$1\r\nb\r\n")
