@@ -42,3 +42,22 @@ jobs:
 
       - name: Run checks
         run: mise run pre-commit
+
+  compat:
+    if: >-
+      ${{ github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name != github.repository ||
+          !startsWith(github.head_ref, 'renovate/') }}
+    name: Check client compatibility
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: jdx/mise-action@v5
+
+      - name: Check with redis-cli and redis-benchmark
+        run: mise run compat
