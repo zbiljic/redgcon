@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,10 +39,14 @@ var ErrOutputLimit = errors.New("redgcon: output buffer limit exceeded")
 // sooner once flushSize bytes of them are waiting. After sending, it keeps
 // a reply buffer of up to keptReplyCap bytes for the next read and drops
 // a larger one, so a single large reply doesn't pin memory for the life of
-// the connection.
+// the connection. Likewise it keeps the buffer that holds a request split
+// across reads, once the request is handled, only up to keptInputCap bytes:
+// several times gnet's 64 KiB read, so that a pipeline whose reads end
+// partway through a request keeps its buffer.
 const (
 	flushSize    = 16 << 10
 	keptReplyCap = 64 << 10
+	keptInputCap = 256 << 10
 )
 
 // Every expireInterval, the server removes up to expireBatch expired keys
@@ -384,26 +389,32 @@ func (e *events) OnTraffic(gc gnet.Conn) gnet.Action {
 	}
 	if c.closing {
 		// Woken by OnTick, or more requests, which are dropped.
+		c.in = nil
 		if n := gc.InboundBuffered(); n > 0 {
 			_, _ = gc.Discard(n) //noalloc:exempt cold: a closing connection drops what it receives
 		}
 		return e.closeWhenSent(gc)
 	}
-	// A large value arrives over many reads. Wait until gnet has buffered
-	// all of it, rather than copying the buffered part and parsing it again
-	// at every read, which would take time quadratic in its size.
-	// A request of many arguments is still parsed again from its first
-	// byte at every read: Need covers only the large value it stops in.
-	if c.need > 0 {
-		if gc.InboundBuffered() < c.need {
-			return gnet.None
-		}
-		c.need = 0
+	// A request split across reads waits in c.in, and each read appends
+	// only the bytes it brought, which the parser checks from where it
+	// stopped. So the request costs time linear in its size: gnet would
+	// instead copy everything it buffered at every Peek. Without a partial
+	// request, gnet's buffer is parsed in place.
+	var buf []byte
+	if len(c.in) == 0 {
+		// gnet's ring buffer is empty: every read takes all of it. So
+		// Peek returns the bytes just read without copying.
+		buf, _ = gc.Peek(-1) //noalloc:exempt measured: gnet copies only from a ring buffer, which OnTraffic leaves empty (TestOnTrafficNoAllocs)
+	} else if buf = c.readMore(gc); buf == nil {
+		// A large value arrives over many reads. Wait until all of it is
+		// here before parsing.
+		return gnet.None
 	}
+	c.need = 0
 	c.w.Reset(c.w.Bytes()[:0])
 
-	buf, _ := gc.Peek(-1) //noalloc:exempt amortized: gnet copies a request split across reads into a pooled buffer
 	var off int
+	partial := false
 	for off < len(buf) && !c.closing {
 		args, n, err := c.parser.Next(buf[off:])
 		off += n
@@ -416,21 +427,34 @@ func (e *events) OnTraffic(gc gnet.Conn) gnet.Action {
 		if len(args) == 0 {
 			// The rest of the request is still to come.
 			c.need = c.parser.Need()
+			partial = true
 			break
 		}
 		// noalloc checks the handlers it can see reach here, such as
 		// Commands.Serve; an application checks its own.
 		e.handler(c, args)
+		if cap(c.in) > keptInputCap {
+			// The arguments point into c.in, which keepPartial may drop.
+			// They share the parser's slice, so clearing them keeps the
+			// parser from holding on to c.in, while it keeps the slice.
+			clear(args)
+		}
 		if len(c.w.Bytes()) >= flushSize {
 			if err := c.flush(); err != nil {
 				return gnet.Close
 			}
 		}
 	}
-	// The arguments point into buf, which Discard may recycle, so it
-	// waits until the handlers are done. Discard(0) would drop everything.
-	if off > 0 {
-		_, _ = gc.Discard(off) //noalloc:exempt amortized: gnet puts the pooled buffer back
+	// The arguments point into buf, so it changes only once the handlers
+	// are done. Without a partial request, buf is gnet's: drop what was
+	// handled here, since keepPartial is too large to inline and whole
+	// requests are the common case. Discard(0) would drop everything.
+	if len(c.in) == 0 && !partial {
+		if off > 0 {
+			_, _ = gc.Discard(off) //noalloc:exempt measured: gnet returns a buffer to its pool only after a Peek that copied, which OnTraffic avoids (TestOnTrafficNoAllocs)
+		}
+	} else {
+		c.keepPartial(gc, buf, off, partial)
 	}
 	if err := c.flush(); err != nil {
 		return gnet.Close
@@ -439,6 +463,53 @@ func (e *events) OnTraffic(gc gnet.Conn) gnet.Action {
 		return e.closeWhenSent(gc)
 	}
 	return gnet.None
+}
+
+// readMore appends the bytes gnet has buffered to the partial request in
+// c.in, and returns c.in, or nil while it holds fewer than c.need bytes.
+// It is kept out of OnTraffic, whose whole requests its code would slow.
+func (c *Conn) readMore(gc gnet.Conn) []byte {
+	if n := gc.InboundBuffered(); n > 0 {
+		if cap(c.in)-len(c.in) < n {
+			// Double it, so a large request is copied a bounded number of
+			// times.
+			c.in = slices.Grow(c.in, max(n, cap(c.in))) //noalloc:exempt growth: the input buffer grows to the largest split request, then is reused
+		}
+		m, _ := gc.Read(c.in[len(c.in) : len(c.in)+n]) //noalloc:exempt measured: gnet copies into the slice it is given and allocates nothing (BenchmarkServerManyArgs)
+		c.in = c.in[:len(c.in)+m]
+	}
+	if len(c.in) < c.need {
+		return nil
+	}
+	return c.in
+}
+
+// keepPartial keeps the bytes of buf from off on, a request still to
+// come, in c.in when partial is set, and drops the rest of buf from where
+// it came from: c.in or gnet.
+func (c *Conn) keepPartial(gc gnet.Conn, buf []byte, off int, partial bool) {
+	if len(c.in) == 0 {
+		// buf is gnet's. Discard(0) would drop everything.
+		if partial && off < len(buf) {
+			c.in = append(c.in, buf[off:]...) //noalloc:exempt growth: the input buffer grows to the largest split request, then is reused
+			off = len(buf)
+		}
+		if off > 0 {
+			_, _ = gc.Discard(off) //noalloc:exempt measured: gnet returns a buffer to its pool only after a Peek that copied, which OnTraffic avoids (TestOnTrafficNoAllocs)
+		}
+		return
+	}
+	if !partial {
+		// Every request was handled, or the connection is closing and
+		// drops the rest.
+		off = len(c.in)
+	}
+	if off > 0 {
+		c.in = c.in[:copy(c.in, c.in[off:])]
+	}
+	if len(c.in) == 0 && cap(c.in) > keptInputCap {
+		c.in = nil
+	}
 }
 
 // closeWhenSent closes a connection that is closing once gnet has sent

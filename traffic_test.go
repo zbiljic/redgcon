@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"weak"
 
 	"github.com/panjf2000/gnet/v2"
 
@@ -14,13 +17,15 @@ import (
 
 // fakeConn is the part of a gnet.Conn that OnTraffic uses. in holds the
 // bytes received and not yet discarded, as gnet keeps them between reads,
-// and out the bytes written.
+// and out the bytes written. read counts the bytes handed out by Peek and
+// Read, the work gnet does to give OnTraffic its input.
 type fakeConn struct {
 	gnet.Conn // nil: any other method panics
 	ctx       any
 	in, out   []byte
 	writes    int
 	peeks     int
+	read      int
 	writeErr  error // returned by Write, which then writes nothing
 	outbound  int   // what OutboundBuffered says gnet has yet to send
 	wakes     int
@@ -43,7 +48,15 @@ func (f *fakeConn) Peek(n int) ([]byte, error) {
 		panic("Peek: only -1 is expected")
 	}
 	f.peeks++
+	f.read += len(f.in)
 	return f.in, nil
+}
+
+func (f *fakeConn) Read(p []byte) (int, error) {
+	n := copy(p, f.in)
+	f.in = f.in[:copy(f.in, f.in[n:])]
+	f.read += n
+	return n, nil
 }
 
 func (f *fakeConn) Discard(n int) (int, error) {
@@ -202,7 +215,7 @@ func TestOnTrafficReplyBuffer(t *testing.T) {
 }
 
 // TestOnTrafficLargeValue sends a large value in many reads and checks that
-// the server reads the buffered input only when the value has all arrived.
+// the server takes each byte from gnet's buffers about once.
 func TestOnTrafficLargeValue(t *testing.T) {
 	e, f := open(t, &Server{})
 	v := strings.Repeat("v", 1<<20)
@@ -214,11 +227,58 @@ func TestOnTrafficLargeValue(t *testing.T) {
 	if want := "+PONG\r\n" + bulk(v) + "+PONG\r\n"; string(f.out) != want || len(f.in) != 0 {
 		t.Fatalf("wrote %d bytes, left %d", len(f.out), len(f.in))
 	}
-	// Once for the first read, which holds the length, and once when the
-	// value has arrived.
-	if f.peeks != 2 {
-		t.Fatalf("%d calls to Peek, want 2", f.peeks)
+	if f.read > 2*len(req) {
+		t.Fatalf("read %d bytes of a %d-byte request", f.read, len(req))
 	}
+}
+
+// TestOnTrafficManyArgs sends a request of many small arguments in many
+// reads and checks that the server takes each byte from gnet's buffers
+// about once, rather than all it has buffered at every read.
+func TestOnTrafficManyArgs(t *testing.T) {
+	e, f := open(t, &Server{Handler: func(conn *Conn, args [][]byte) {
+		conn.WriteInt(len(args))
+	}})
+	const n = 20000
+	arg := "$100\r\n" + strings.Repeat("v", 100) + "\r\n"
+	req := "*" + strconv.Itoa(n) + "\r\n" + strings.Repeat(arg, n)
+	const chunk = 4 << 10
+	for i := 0; i < len(req); i += chunk {
+		f.receive(e, req[i:min(i+chunk, len(req))])
+	}
+	if want := ":" + strconv.Itoa(n) + "\r\n"; string(f.out) != want || len(f.in) != 0 {
+		t.Fatalf("wrote %q, left %d", f.out, len(f.in))
+	}
+	if f.read > 2*len(req) {
+		t.Fatalf("read %d bytes of a %d-byte request", f.read, len(req))
+	}
+	if c := f.ctx.(*Conn); c.in != nil {
+		t.Fatalf("kept an input buffer of %d bytes", cap(c.in))
+	}
+}
+
+// TestOnTrafficDropsLargeInput checks that once a large split request is
+// handled, nothing keeps the buffer that held it alive: not the
+// connection, nor the parser's arguments, which point into it.
+func TestOnTrafficDropsLargeInput(t *testing.T) {
+	var arg weak.Pointer[byte]
+	e, f := open(t, &Server{Handler: func(conn *Conn, args [][]byte) {
+		arg = weak.Make(&args[1][0])
+		conn.WriteInt(len(args))
+	}})
+	req := array("SET", "k", strings.Repeat("v", 4*keptInputCap))
+	const chunk = 4 << 10
+	for i := 0; i < len(req); i += chunk {
+		f.receive(e, req[i:min(i+chunk, len(req))])
+	}
+	if string(f.out) != ":3\r\n" {
+		t.Fatalf("wrote %q", f.out)
+	}
+	runtime.GC()
+	if arg.Value() != nil {
+		t.Fatal("the buffer of a handled request is still reachable")
+	}
+	runtime.KeepAlive(f) // and through it the Conn and its parser
 }
 
 // TestOnTrafficLargeValueLast checks that a large value is handled when its

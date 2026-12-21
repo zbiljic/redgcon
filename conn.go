@@ -47,9 +47,10 @@ type Conn struct {
 	db      keyspace.DB
 	keyPos  []int
 
-	// need, if above zero, is the size of a request that is still
-	// arriving, from resp.Parser.Need: the server waits until it has that
-	// many bytes before parsing it again.
+	// in holds the bytes of a request that is still arriving, and need,
+	// if above zero, its size from resp.Parser.Need: the server waits
+	// until in holds that many bytes before parsing it again.
+	in   []byte
 	need int
 
 	// err is the protocol error or ErrOutputLimit that closes the
