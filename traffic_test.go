@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"weak"
 
 	"github.com/panjf2000/gnet/v2"
@@ -404,6 +405,375 @@ func TestOnTrafficCloseQueued(t *testing.T) {
 	e.OnTick()
 	if f.wakes != 1 {
 		t.Fatal("OnTick woke a closed connection")
+	}
+}
+
+// clock drives OnTick by hand for a connection's timeouts.
+type clock struct {
+	t   *testing.T
+	e   *events
+	now time.Duration
+}
+
+// newClock returns a clock for e and ticks once, at 1s, which starts the
+// timers of the connections open.
+func newClock(t *testing.T, e *events) *clock {
+	e.ks = keyspace.New()
+	k := &clock{t: t, e: e, now: time.Second}
+	e.tick(k.read)
+	return k
+}
+
+func (k *clock) read() int64 { return int64(k.now) }
+
+// advance moves the clock on by d and ticks.
+func (k *clock) advance(d time.Duration) {
+	k.now += d
+	k.e.tick(k.read)
+}
+
+// TestOnTrafficIdleTimeout checks that OnTick wakes a connection on which
+// nothing has arrived for IdleTimeout, which then closes with
+// ErrIdleTimeout, and not before, even when a wake-up finds a request
+// that is only partly here.
+func TestOnTrafficIdleTimeout(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	for _, partial := range []string{"", "*1\r\n$4\r\nPI"} {
+		e, f := open(t, &Server{IdleTimeout: idle})
+		c := f.ctx.(*Conn)
+		k := newClock(t, e)
+		k.advance(100 * time.Millisecond)
+		if a := f.receive(e, "PING\r\n"+partial); a != gnet.None {
+			t.Fatalf("action %v, want None", a)
+		}
+		// The sweep after the read starts the idle time; that is at most
+		// a sweep after it, so it never ends early.
+		k.advance(100 * time.Millisecond)
+		k.advance(100 * time.Millisecond)
+		if a := e.OnTraffic(f); a != gnet.None || f.wakes != 0 {
+			t.Fatalf("%q: action %v, %d wakes before the timeout", partial, a, f.wakes)
+		}
+		k.advance(100 * time.Millisecond)
+		if f.wakes != 1 {
+			t.Fatalf("%q: %d wakes, want 1", partial, f.wakes)
+		}
+		// The first wake-up past the timeout only notes it, as do others
+		// queued with it; one at least a sweep later closes.
+		for range 2 {
+			if a := e.OnTraffic(f); a != gnet.None {
+				t.Fatalf("%q: action %v on a wake-up just past the timeout, want None", partial, a)
+			}
+		}
+		k.advance(100 * time.Millisecond)
+		if a := e.OnTraffic(f); a != gnet.None {
+			t.Fatalf("%q: action %v on the next tick, which may be moments later, want None", partial, a)
+		}
+		k.advance(100 * time.Millisecond)
+		if f.wakes != 3 {
+			t.Fatalf("%q: %d wakes, want 3", partial, f.wakes)
+		}
+		if a := e.OnTraffic(f); a != gnet.Close || c.err != ErrIdleTimeout {
+			t.Fatalf("%q: action %v, err %v, want Close and ErrIdleTimeout", partial, a, c.err)
+		}
+		e.OnClose(f, nil)
+		if len(e.timers) != 0 {
+			t.Fatal("OnClose left the timer")
+		}
+	}
+}
+
+// TestOnTrafficIdleActive checks that a connection that receives a request
+// every sweep isn't timed out, and that bytes arriving between the sweep
+// and the wake-up keep it open.
+func TestOnTrafficIdleActive(t *testing.T) {
+	e, f := open(t, &Server{IdleTimeout: 200 * time.Millisecond})
+	k := newClock(t, e)
+	for range 10 {
+		k.advance(100 * time.Millisecond)
+		if a := f.receive(e, "PING\r\n"); a != gnet.None {
+			t.Fatalf("action %v, want None", a)
+		}
+	}
+	if f.wakes != 0 {
+		t.Fatalf("%d wakes", f.wakes)
+	}
+	// The last read came after the sweep, so the idle time starts at the
+	// next one.
+	k.advance(200 * time.Millisecond)
+	k.advance(100 * time.Millisecond)
+	if f.wakes != 0 {
+		t.Fatalf("%d wakes before the timeout", f.wakes)
+	}
+	k.advance(100 * time.Millisecond)
+	if f.wakes != 1 {
+		t.Fatalf("%d wakes, want 1", f.wakes)
+	}
+	// A request arrives before the wake-up runs.
+	if a := f.receive(e, "PING\r\n"); a != gnet.None {
+		t.Fatalf("action %v, want None", a)
+	}
+	if a := e.OnTraffic(f); a != gnet.None {
+		t.Fatalf("action %v on the wake-up after a read, want None", a)
+	}
+}
+
+// TestOnTrafficIdleTrickle checks that a request arriving a few bytes at a
+// time, every 300 ms for many times IdleTimeout, keeps the connection open
+// while it waits in c.in: each read counts, however little it brings next
+// to what is already there. Then no sweep finds it due; the wake-ups it
+// would get if a read went uncounted are run, and would close it.
+// It covers a large value, which waits until it is all here, and many
+// arguments, which are parsed as they arrive.
+func TestOnTrafficIdleTrickle(t *testing.T) {
+	reqs := map[string]string{
+		"large value": "*1\r\n$200\r\n" + strings.Repeat("v", 200) + "\r\n",
+		"many args":   "*30\r\n" + strings.Repeat("$1\r\na\r\n", 30),
+	}
+	for name, req := range reqs {
+		e, f := open(t, &Server{
+			IdleTimeout: time.Second,
+			Handler:     func(conn *Conn, args [][]byte) { conn.WriteInt(len(args)) },
+		})
+		c := f.ctx.(*Conn)
+		k := newClock(t, e)
+		const piece = 3
+		for i := 0; i < len(req); i += piece {
+			for range 3 {
+				k.advance(100 * time.Millisecond)
+				for f.wakes > 0 {
+					f.wakes--
+					if a := e.OnTraffic(f); a != gnet.None {
+						t.Fatalf("%s: action %v, err %v on a wake-up at byte %d", name, a, c.err, i)
+					}
+				}
+			}
+			if a := f.receive(e, req[i:min(i+piece, len(req))]); a != gnet.None {
+				t.Fatalf("%s: action %v, err %v at byte %d", name, a, c.err, i)
+			}
+			if i+piece < len(req) && (len(c.in) == 0 || len(f.in) != 0) {
+				t.Fatalf("%s: at byte %d, c.in holds %d and gnet %d", name, i, len(c.in), len(f.in))
+			}
+		}
+		if string(f.out) != ":1\r\n" && string(f.out) != ":30\r\n" {
+			t.Fatalf("%s: wrote %q", name, f.out)
+		}
+	}
+}
+
+// TestOnTrafficWriteTimeout checks that a connection whose replies stay
+// queued with none sent for WriteTimeout closes with ErrWriteTimeout,
+// that sending some of them restarts the time, and that a connection that
+// is closing, which waits for its replies to be sent, is timed out too.
+func TestOnTrafficWriteTimeout(t *testing.T) {
+	const write = 200 * time.Millisecond
+	for _, req := range []string{"PING\r\n", "QUIT\r\n"} {
+		e, f := open(t, &Server{WriteTimeout: write})
+		c := f.ctx.(*Conn)
+		k := newClock(t, e)
+		f.outbound = 1000
+		if a := f.receive(e, req); a != gnet.None {
+			t.Fatalf("%q: action %v, want None", req, a)
+		}
+		// Every sweep wakes it while replies wait, to see whether they
+		// are being sent.
+		step := func(want gnet.Action) {
+			t.Helper()
+			wakes := f.wakes
+			k.advance(100 * time.Millisecond)
+			if f.wakes != wakes+1 && !c.closing {
+				t.Fatalf("%q at %v: not woken", req, k.now)
+			}
+			if a := e.OnTraffic(f); a != want {
+				t.Fatalf("%q at %v: action %v, want %v", req, k.now, a, want)
+			}
+		}
+		step(gnet.None) // the time starts
+		step(gnet.None)
+		f.outbound = 900 // some were sent
+		step(gnet.None)
+		step(gnet.None) // the time starts again
+		step(gnet.None)
+		step(gnet.None) // timed out, to be confirmed a sweep later
+		step(gnet.None)
+		step(gnet.Close)
+		if c.err != ErrWriteTimeout {
+			t.Fatalf("%q: err %v, want ErrWriteTimeout", req, c.err)
+		}
+	}
+}
+
+// TestOnTrafficTimeoutLateLoop checks that a connection found timed out
+// isn't closed if bytes arrive, or replies are sent, before the next
+// sweep: after a handler held the loop up, gnet may run the wake-up before
+// the read or write that waited meanwhile.
+func TestOnTrafficTimeoutLateLoop(t *testing.T) {
+	t.Run("idle", func(t *testing.T) {
+		e, f := open(t, &Server{IdleTimeout: 200 * time.Millisecond})
+		k := newClock(t, e)
+		for range 4 {
+			k.advance(100 * time.Millisecond)
+		}
+		if a := e.OnTraffic(f); a != gnet.None || f.wakes == 0 {
+			t.Fatalf("action %v, %d wakes: want the timeout noted", a, f.wakes)
+		}
+		f.receive(e, "PING\r\n") // the read that waited
+		k.advance(100 * time.Millisecond)
+		if a := e.OnTraffic(f); a != gnet.None {
+			t.Fatalf("action %v after a read, want None", a)
+		}
+	})
+	t.Run("write", func(t *testing.T) {
+		e, f := open(t, &Server{WriteTimeout: 200 * time.Millisecond})
+		k := newClock(t, e)
+		f.outbound = 1000
+		f.receive(e, "PING\r\n")
+		for range 3 {
+			k.advance(100 * time.Millisecond)
+		}
+		if a := e.OnTraffic(f); a != gnet.None {
+			t.Fatalf("action %v, want the timeout noted", a)
+		}
+		f.outbound = 500 // the write that waited
+		k.advance(100 * time.Millisecond)
+		if a := e.OnTraffic(f); a != gnet.None {
+			t.Fatalf("action %v after replies were sent, want None", a)
+		}
+	})
+}
+
+// TestOnTrafficWriteSent checks that once the replies are sent, the write
+// time stops and OnTick stops waking the connection.
+func TestOnTrafficWriteSent(t *testing.T) {
+	e, f := open(t, &Server{WriteTimeout: 200 * time.Millisecond})
+	k := newClock(t, e)
+	f.outbound = 1000
+	f.receive(e, "PING\r\n")
+	for range 5 {
+		k.advance(100 * time.Millisecond)
+		f.outbound -= 100
+		if a := e.OnTraffic(f); a != gnet.None {
+			t.Fatalf("action %v while replies are sent, want None", a)
+		}
+	}
+	f.outbound = 0
+	if a := e.OnTraffic(f); a != gnet.None {
+		t.Fatalf("action %v, want None", a)
+	}
+	wakes := f.wakes
+	for range 5 {
+		k.advance(100 * time.Millisecond)
+	}
+	if f.wakes != wakes {
+		t.Fatalf("%d wakes with no replies waiting", f.wakes-wakes)
+	}
+}
+
+// TestOnTrafficWriteTimeoutGreeting checks that what Accept writes is
+// timed too: a client that never reads it nor sends anything is closed
+// with ErrWriteTimeout, and once it is sent the connection isn't woken.
+func TestOnTrafficWriteTimeoutGreeting(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		e := &events{srv: &Server{
+			WriteTimeout: 200 * time.Millisecond,
+			Accept: func(c *Conn) bool {
+				c.WriteString("HELLO")
+				return true
+			},
+		}, handler: testHandler}
+		f := &fakeConn{}
+		out, _ := e.OnOpen(f)
+		if !sent {
+			f.outbound = len(out) // gnet queued it all
+		}
+		c := f.ctx.(*Conn)
+		k := newClock(t, e)
+		// Run OnTraffic for each wake-up, as gnet would.
+		a, handled := gnet.None, 0
+		for range 5 {
+			for ; handled < f.wakes && a == gnet.None; handled++ {
+				a = e.OnTraffic(f)
+			}
+			k.advance(100 * time.Millisecond)
+		}
+		switch {
+		case sent && (f.wakes != 1 || a != gnet.None):
+			t.Fatalf("greeting sent: %d wakes, action %v, want 1 wake-up and None", f.wakes, a)
+		case !sent && (a != gnet.Close || c.err != ErrWriteTimeout):
+			t.Fatalf("greeting unread: action %v, err %v, want Close and ErrWriteTimeout", a, c.err)
+		}
+	}
+}
+
+// TestTimerSweepClock checks that a sweep reads the clock for a read it
+// finds after it started, rather than using its start time, which would
+// date the read too early and could time the connection out early.
+func TestTimerSweepClock(t *testing.T) {
+	e, f := open(t, &Server{IdleTimeout: 200 * time.Millisecond, WriteTimeout: 200 * time.Millisecond})
+	k := newClock(t, e)
+	f.outbound = 1000
+	f.receive(e, "PING\r\n")
+	start := k.now + 100*time.Millisecond
+	calls := 0
+	e.tick(func() int64 {
+		calls++
+		if calls == 1 {
+			return int64(start)
+		}
+		return int64(start + 150*time.Millisecond) // the sweep ran late
+	})
+	tm := f.ctx.(*Conn).tm
+	want := int64(start + 150*time.Millisecond)
+	if got := tm.idleSince.Load(); got != want {
+		t.Fatalf("idleSince %v, want %v", time.Duration(got), time.Duration(want))
+	}
+	if got := tm.stalled.Load(); got != want {
+		t.Fatalf("stalled %v, want %v", time.Duration(got), time.Duration(want))
+	}
+}
+
+// TestTimerSweepRace checks that a read, or replies being sent, while a
+// sweep takes in the last one isn't lost: the sweep clears the flag before
+// it reads the clock, so what happens meanwhile sets it again.
+func TestTimerSweepRace(t *testing.T) {
+	e, f := open(t, &Server{IdleTimeout: 200 * time.Millisecond, WriteTimeout: 200 * time.Millisecond})
+	tm := f.ctx.(*Conn).tm
+	k := newClock(t, e)
+	f.outbound = 1000
+	f.receive(e, "PING\r\n")
+	k.advance(100 * time.Millisecond) // starts the write time
+	f.outbound = 900
+	f.receive(e, "PING\r\n") // a read, and some replies sent
+	k.now += 100 * time.Millisecond
+	e.tick(func() int64 {
+		// The loop runs while the sweep reads the clock: neither time may
+		// be used meanwhile, and what it sees sets the flags again.
+		if tm.idleSince.Load() != 0 && !tm.read.Load() || tm.stalled.Load() != 0 && !tm.sent.Load() {
+			t.Error("a cleared flag with a time the loop could use")
+		}
+		f.outbound -= 100
+		f.receive(e, "PING\r\n")
+		return int64(k.now)
+	})
+	if !tm.read.Load() || !tm.sent.Load() {
+		t.Fatalf("read %v, sent %v after the sweep, want both set", tm.read.Load(), tm.sent.Load())
+	}
+}
+
+// TestOnTrafficNoTimeouts checks that a server with no timeouts times no
+// connection.
+func TestOnTrafficNoTimeouts(t *testing.T) {
+	e, f := open(t, &Server{})
+	if c := f.ctx.(*Conn); c.tm != nil || len(e.timers) != 0 {
+		t.Fatal("a timer with no timeouts")
+	}
+	k := newClock(t, e)
+	f.outbound = 1000
+	f.receive(e, "PING\r\n")
+	for range 100 {
+		k.advance(100 * time.Millisecond)
+	}
+	if f.wakes != 0 {
+		t.Fatalf("%d wakes", f.wakes)
 	}
 }
 

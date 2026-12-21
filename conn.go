@@ -3,6 +3,7 @@ package redgcon
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 
 	"github.com/panjf2000/gnet/v2"
 
@@ -53,13 +54,18 @@ type Conn struct {
 	in   []byte
 	need int
 
-	// err is the protocol error or ErrOutputLimit that closes the
-	// connection, reported to Server.Closed.
+	// err is the protocol error, ErrOutputLimit, ErrIdleTimeout or
+	// ErrWriteTimeout that closes the connection, reported to
+	// Server.Closed.
 	err error
 
 	// maxOutput is Server.MaxOutputBuffer: above zero, flush closes the
 	// connection once more than this many bytes wait to be sent.
 	maxOutput int
+
+	// tm times the connection for Server.IdleTimeout and WriteTimeout. It
+	// is nil when neither is set.
+	tm *timer
 
 	// closing is set by Close: the server sends the replies written so far
 	// and then closes the connection.
@@ -68,6 +74,141 @@ type Conn struct {
 	// accepted is set once Server.Accept has let the connection in, so that
 	// Server.Closed is called only for connections it saw open.
 	accepted bool
+}
+
+// timer times a connection for [Server.IdleTimeout] and
+// [Server.WriteTimeout]. The loop that serves the connection notes what
+// happens on it in flags; OnTick, on gnet's ticker goroutine, turns the
+// flags into times at each sweep and wakes the connections that may have
+// timed out, and the loop then decides. As every time is read from the
+// clock after the event, never from a clock that lags it, a connection
+// doesn't time out early, however late the ticker runs. And as the loop
+// closes a connection only when it still finds it timed out a sweep after
+// it first did, a loop held up by a handler first handles the reads and
+// writes that waited meanwhile, which gnet may run after the wake-up.
+//
+// OnTick reads only gc, idle, write and the atomics.
+type timer struct {
+	gc  gnet.Conn
+	now *atomic.Int64 // when OnTick last ran, from monotime
+
+	// idle and write are the timeouts in nanoseconds; zero means none.
+	idle, write int64
+
+	// The loop sets read when bytes arrive and sent when it sees that
+	// some replies have been sent, and OnTick clears them at each sweep.
+	// waiting is set while replies wait to be sent.
+	read, sent, waiting atomic.Bool
+
+	// idleSince is a time since which nothing has arrived, and stalled, if
+	// not zero, one since which replies have been waiting with none of them
+	// sent. Only OnTick sets them, from monotime.
+	idleSince, stalled atomic.Int64
+
+	// outbound is how many bytes of replies gnet had yet to send when the
+	// loop last looked. Only the loop uses it.
+	outbound int
+
+	// suspect, if not zero, is when check first found the connection
+	// timed out, since when it hasn't found otherwise. Only the loop uses
+	// it.
+	suspect int64
+}
+
+// check notes, at the start of OnTraffic, whether bytes have arrived or
+// replies have been sent since the loop last looked, and returns
+// ErrWriteTimeout or ErrIdleTimeout if the connection has timed out.
+// A closing connection is never idle: it ignores what arrives.
+func (t *timer) check(closing bool) error {
+	// OnTraffic leaves gnet's input buffer empty unless the connection is
+	// closing: it moves a partial request to c.in. So any input gnet holds
+	// arrived since, and a wake-up, which brings none, isn't taken for a
+	// read, even while a partial request waits.
+	if t.gc.InboundBuffered() > 0 {
+		set(&t.read)
+	}
+	out := t.gc.OutboundBuffered()
+	t.wrote(out)
+	now := t.now.Load()
+	var err error
+	if t.write > 0 && out > 0 && !t.sent.Load() {
+		if s := t.stalled.Load(); s != 0 && now-s >= t.write {
+			err = ErrWriteTimeout
+		}
+	}
+	if err == nil && t.idle > 0 && !closing && !t.read.Load() {
+		if s := t.idleSince.Load(); s != 0 && now-s >= t.idle {
+			err = ErrIdleTimeout
+		}
+	}
+	switch {
+	case err == nil:
+		t.suspect = 0
+	case t.suspect == 0:
+		t.suspect = now
+		err = nil
+	case now-t.suspect < 2*int64(sweepInterval):
+		// now is when OnTick last ran, up to a sweep before the first
+		// finding, so two sweeps of it are at least one since.
+		err = nil
+	}
+	return err
+}
+
+// wrote notes, on the loop, that out bytes of replies wait to be sent.
+func (t *timer) wrote(out int) {
+	if out < t.outbound {
+		set(&t.sent)
+	}
+	if (out > 0) != (t.outbound > 0) {
+		t.waiting.Store(out > 0)
+	}
+	t.outbound = out
+}
+
+// set sets b, without writing to it when it is already set.
+func set(b *atomic.Bool) {
+	if !b.Load() {
+		b.Store(true)
+	}
+}
+
+// sweep updates the times from the flags, on the ticker goroutine at time
+// now, and reports whether the loop should look at the connection: it may
+// have been idle too long, or replies wait, which the loop looks at every
+// sweep to see whether the client is still reading them. To take in a set
+// flag, it zeroes the time, so the loop decides nothing meanwhile, clears
+// the flag and then sets the time from clock: an event before the flag is
+// cleared is older than the time, and one after it sets the flag again
+// for the next sweep, so none is lost or dated too early.
+func (t *timer) sweep(now int64, clock func() int64) bool {
+	due := false
+	if t.idle > 0 {
+		if t.read.Load() {
+			t.idleSince.Store(0)
+			t.read.Store(false)
+			t.idleSince.Store(clock())
+		} else if s := t.idleSince.Load(); s != 0 && now-s >= t.idle {
+			due = true
+		}
+	}
+	if t.write > 0 {
+		if t.sent.Load() {
+			t.stalled.Store(0)
+			t.sent.Store(false)
+		}
+		waiting := t.waiting.Load()
+		switch s := t.stalled.Load(); {
+		case !waiting:
+			if s != 0 {
+				t.stalled.Store(0)
+			}
+		case s == 0:
+			t.stalled.Store(clock())
+		}
+		due = due || waiting
+	}
+	return due
 }
 
 // Context returns the value set with [Conn.SetContext], or nil.

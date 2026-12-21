@@ -383,6 +383,118 @@ func TestServerOutputLimit(t *testing.T) {
 	})
 }
 
+// TestServerIdleTimeout checks that a client that sends nothing is closed
+// with ErrIdleTimeout no sooner than IdleTimeout and no later than a second
+// after it, that a client sending requests more often isn't, and that
+// with no IdleTimeout a silent client isn't.
+func TestServerIdleTimeout(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	cc := newClosedConns()
+	addr := serve(t, &Server{Closed: cc.closed, IdleTimeout: idle})
+	if err := cc.wait(t); err != nil { // serve's check
+		t.Fatal(err)
+	}
+	t.Run("silent", func(t *testing.T) {
+		c := dial(t, "unix", addr)
+		start := time.Now()
+		send(t, c, "PING\r\n")
+		expect(t, c, "+PONG\r\n")
+		expectEOF(t, c)
+		if d := time.Since(start); d < idle || d > idle+time.Second {
+			t.Fatalf("closed after %v, want from %v to %v", d, idle, idle+time.Second)
+		}
+		if err := cc.wait(t); !errors.Is(err, ErrIdleTimeout) {
+			t.Fatalf("Closed got %v, want ErrIdleTimeout", err)
+		}
+	})
+	t.Run("active", func(t *testing.T) {
+		c := dial(t, "unix", addr)
+		for range 20 {
+			time.Sleep(50 * time.Millisecond)
+			send(t, c, "PING\r\n")
+			expect(t, c, "+PONG\r\n")
+		}
+	})
+	t.Run("default", func(t *testing.T) {
+		addr := serve(t, &Server{})
+		c := dial(t, "unix", addr)
+		time.Sleep(time.Second)
+		send(t, c, "PING\r\n")
+		expect(t, c, "+PONG\r\n")
+	})
+}
+
+// TestServerWriteTimeout checks that a client that doesn't read its
+// replies is closed with ErrWriteTimeout no sooner than WriteTimeout and
+// no later than a second after it, also when it asked to close with QUIT,
+// and that a client reading slowly but steadily isn't.
+func TestServerWriteTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("gnet's writes on Windows wait for the socket instead of queueing")
+	}
+	const write = 200 * time.Millisecond
+	cc := newClosedConns()
+	addr := serve(t, &Server{Closed: cc.closed, WriteTimeout: write})
+	if err := cc.wait(t); err != nil { // serve's check
+		t.Fatal(err)
+	}
+	// An 8 MiB reply is more than any default socket buffer takes.
+	big := "BIG " + strconv.Itoa(8<<20) + "\r\n"
+	for _, tt := range []struct{ name, req string }{
+		{"no read", big},
+		{"quit", big + "QUIT\r\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := dial(t, "unix", addr)
+			start := time.Now()
+			send(t, c, tt.req)
+			// Closed is called without the client reading.
+			err := cc.wait(t)
+			if d := time.Since(start); d < write || d > write+time.Second {
+				t.Fatalf("closed after %v, want from %v to %v", d, write, write+time.Second)
+			}
+			if !errors.Is(err, ErrWriteTimeout) {
+				t.Fatalf("Closed got %v, want ErrWriteTimeout", err)
+			}
+		})
+	}
+	t.Run("slow reader", func(t *testing.T) {
+		cc := newClosedConns()
+		addr := serve(t, &Server{Closed: cc.closed, WriteTimeout: 300 * time.Millisecond})
+		if err := cc.wait(t); err != nil { // serve's check
+			t.Fatal(err)
+		}
+		c := dial(t, "unix", addr)
+		const n = 2 << 20
+		send(t, c, "BIG "+strconv.Itoa(n)+"\r\n")
+		want := bulk(strings.Repeat("x", n))
+		got := make([]byte, 0, len(want))
+		buf := make([]byte, 64<<10)
+		start := time.Now()
+		for len(got) < len(want) {
+			time.Sleep(50 * time.Millisecond)
+			m, err := io.ReadFull(c, buf[:min(len(buf), len(want)-len(got))])
+			if err != nil {
+				t.Fatalf("after %d bytes: %v", len(got), err)
+			}
+			got = append(got, buf[:m]...)
+		}
+		if string(got) != want {
+			t.Fatal("wrong reply")
+		}
+		if d := time.Since(start); d < time.Second {
+			t.Fatalf("read the reply in %v, want over a second", d)
+		}
+		send(t, c, "PING\r\n")
+		expect(t, c, "+PONG\r\n")
+		select {
+		case <-cc.ch:
+			t.Fatal("Closed called for a client that reads")
+		default:
+		}
+	})
+}
+
 func TestServerClientClose(t *testing.T) {
 	cc := newClosedConns()
 	addr := serve(t, &Server{Closed: cc.closed})

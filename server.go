@@ -35,6 +35,15 @@ var ErrServerClosed = errors.New("redgcon: server closed")
 // replies were waiting to be sent.
 var ErrOutputLimit = errors.New("redgcon: output buffer limit exceeded")
 
+// ErrIdleTimeout is what [Server.Closed] receives for a connection that the
+// server closed because nothing arrived on it for [Server.IdleTimeout].
+var ErrIdleTimeout = errors.New("redgcon: idle timeout")
+
+// ErrWriteTimeout is what [Server.Closed] receives for a connection that
+// the server closed because none of its waiting replies could be sent for
+// [Server.WriteTimeout].
+var ErrWriteTimeout = errors.New("redgcon: write timeout")
+
 // The server sends replies once it has handled every command in a read, or
 // sooner once flushSize bytes of them are waiting. After sending, it keeps
 // a reply buffer of up to keptReplyCap bytes for the next read and drops
@@ -57,6 +66,18 @@ const (
 	expireBusyInterval = 10 * time.Millisecond
 	expireBatch        = 1000
 )
+
+// When IdleTimeout or WriteTimeout is set, the server looks for connections
+// that may have timed out at most every sweepInterval.
+const sweepInterval = 100 * time.Millisecond
+
+// clockStart is where monotime counts from.
+var clockStart = time.Now()
+
+// monotime returns the nanoseconds since clockStart, which is above zero,
+// on the monotonic clock, so that setting the wall clock doesn't change
+// how long a connection has been idle.
+func monotime() int64 { return int64(time.Since(clockStart)) + 1 }
 
 // Server serves the Redis protocol. Set the fields before calling
 // [Server.ListenAndServe] and don't change them after.
@@ -85,7 +106,9 @@ type Server struct {
 	// closed. err is nil when the client or the server closed it normally,
 	// a *resp.ProtocolError when the client sent a malformed request,
 	// [ErrOutputLimit] when the client didn't read its replies fast enough
-	// to stay under MaxOutputBuffer, and the network error otherwise.
+	// to stay under MaxOutputBuffer, [ErrIdleTimeout] or [ErrWriteTimeout]
+	// when IdleTimeout or WriteTimeout closed it, and the network error
+	// otherwise.
 	Closed func(conn *Conn, err error)
 
 	// MaxArgs, MaxBulkLen and MaxInlineLen limit the size of a request, as
@@ -121,6 +144,22 @@ type Server struct {
 	// TCPKeepAlive, if above zero, turns on TCP keep-alive with this idle
 	// time.
 	TCPKeepAlive time.Duration
+
+	// IdleTimeout, if above zero, closes a connection from which nothing
+	// has arrived for this long, like Redis's timeout setting, except that
+	// replies being sent don't count: a client that sends nothing while it
+	// takes longer than this to read a reply is closed. A connection that
+	// is closing and waiting to send its last replies isn't idle: only
+	// WriteTimeout bounds it. Zero means never, Redis's default.
+	IdleTimeout time.Duration
+
+	// WriteTimeout, if above zero, closes a connection that has replies
+	// waiting to be sent and has sent none of them for this long because
+	// the client isn't reading, including one that is closing and waiting
+	// to send its last replies. Zero means waiting however long it takes.
+	// On Windows, where gnet's writes wait for the socket instead of
+	// queueing replies, it has no effect.
+	WriteTimeout time.Duration
 
 	// Logger receives gnet's log messages. Nil means none are logged.
 	Logger *slog.Logger
@@ -282,9 +321,19 @@ type events struct {
 	ks      *keyspace.Keyspace
 
 	// draining holds the connections that are closing but still have
-	// replies queued, which OnTick wakes to check on.
+	// replies queued, which OnTick wakes to check on. timers holds the
+	// timers of the open connections when IdleTimeout or WriteTimeout is
+	// set, which OnTick sweeps.
 	mu       sync.Mutex
 	draining map[gnet.Conn]struct{}
+	timers   map[*timer]struct{}
+
+	// now is when OnTick last ran, from monotime: a coarse clock, so that
+	// timing connections needs no call to the clock on every read.
+	now atomic.Int64
+
+	// lastSweep is when OnTick last swept timers. Only OnTick uses it.
+	lastSweep int64
 }
 
 func (e *events) OnBoot(eng gnet.Engine) gnet.Action {
@@ -299,11 +348,28 @@ func (e *events) OnBoot(eng gnet.Engine) gnet.Action {
 }
 
 // OnTick removes expired keys and wakes the connections that are waiting
-// for their replies to be sent before closing, on gnet's ticker goroutine.
+// for their replies to be sent before closing, and those that may have
+// timed out, on gnet's ticker goroutine.
 func (e *events) OnTick() (time.Duration, gnet.Action) {
+	return e.tick(monotime)
+}
+
+// tick is OnTick with the time read from clock.
+func (e *events) tick(clock func() int64) (time.Duration, gnet.Action) {
+	now := clock()
+	e.now.Store(now)
+	sweep := now-e.lastSweep >= int64(sweepInterval)
 	e.mu.Lock()
 	for gc := range e.draining {
 		_ = gc.Wake(nil)
+	}
+	if sweep && len(e.timers) > 0 {
+		e.lastSweep = now
+		for t := range e.timers {
+			if _, ok := e.draining[t.gc]; t.sweep(now, clock) && !ok {
+				_ = t.gc.Wake(nil)
+			}
+		}
 	}
 	e.mu.Unlock()
 	if e.ks.RemoveExpired(expireBatch) >= expireBatch/4 {
@@ -325,6 +391,9 @@ func (e *events) OnOpen(gc gnet.Conn) ([]byte, gnet.Action) {
 		},
 		maxOutput: s.MaxOutputBuffer,
 	}
+	if s.IdleTimeout > 0 || s.WriteTimeout > 0 {
+		c.tm = e.startTimer(gc)
+	}
 	gc.SetContext(c)
 	if s.Accept != nil && !s.Accept(c) {
 		return closeAfterOpen(gc, c)
@@ -333,9 +402,34 @@ func (e *events) OnOpen(gc gnet.Conn) ([]byte, gnet.Action) {
 	if c.closing {
 		return closeAfterOpen(gc, c)
 	}
+	if c.tm != nil {
+		// What Accept wrote waits to be sent until gnet tries, after this
+		// returns, so the next sweep wakes the connection to check.
+		c.tm.wrote(len(c.w.Bytes()))
+	}
 	// gnet sends the bytes before the next event, so the buffer is free
 	// to reuse by the time OnTraffic resets it.
 	return c.w.Bytes(), gnet.None
+}
+
+// startTimer returns a timer for a new connection and adds it to the ones
+// OnTick sweeps.
+func (e *events) startTimer(gc gnet.Conn) *timer {
+	s := e.srv
+	t := &timer{
+		gc:    gc,
+		now:   &e.now,
+		idle:  int64(max(s.IdleTimeout, 0)),
+		write: int64(max(s.WriteTimeout, 0)),
+	}
+	t.read.Store(true) // so that the first sweep sets idleSince
+	e.mu.Lock()
+	if e.timers == nil {
+		e.timers = make(map[*timer]struct{})
+	}
+	e.timers[t] = struct{}{}
+	e.mu.Unlock()
+	return t
 }
 
 // closeAfterOpen closes a connection that Accept refused or closed. What
@@ -355,9 +449,10 @@ func (e *events) OnClose(gc gnet.Conn, err error) gnet.Action {
 	if !ok {
 		return gnet.None
 	}
-	if c.closing {
+	if c.closing || c.tm != nil {
 		e.mu.Lock()
 		delete(e.draining, gc)
+		delete(e.timers, c.tm)
 		e.mu.Unlock()
 	}
 	if !c.accepted {
@@ -386,6 +481,12 @@ func (e *events) OnTraffic(gc gnet.Conn) gnet.Action {
 	c, ok := gc.Context().(*Conn)
 	if !ok {
 		return gnet.Close
+	}
+	if c.tm != nil {
+		if err := c.tm.check(c.closing); err != nil {
+			c.err = err
+			return gnet.Close
+		}
 	}
 	if c.closing {
 		// Woken by OnTick, or more requests, which are dropped.
@@ -458,6 +559,9 @@ func (e *events) OnTraffic(gc gnet.Conn) gnet.Action {
 	}
 	if err := c.flush(); err != nil {
 		return gnet.Close
+	}
+	if c.tm != nil {
+		c.tm.wrote(gc.OutboundBuffered())
 	}
 	if c.closing {
 		return e.closeWhenSent(gc)
