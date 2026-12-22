@@ -622,6 +622,25 @@ func TestOnTrafficTimeoutLateLoop(t *testing.T) {
 			t.Fatalf("action %v after a read, want None", a)
 		}
 	})
+	t.Run("idle sent", func(t *testing.T) {
+		e, f := open(t, &Server{IdleTimeout: 200 * time.Millisecond})
+		k := newClock(t, e)
+		f.outbound = 1000
+		f.receive(e, "PING\r\n")
+		for range 4 {
+			k.advance(100 * time.Millisecond)
+		}
+		if a := e.OnTraffic(f); a != gnet.None || f.wakes == 0 {
+			t.Fatalf("action %v, %d wakes: want the timeout noted", a, f.wakes)
+		}
+		// Replies sent before a look that would confirm the timeout.
+		f.outbound = 500
+		k.advance(100 * time.Millisecond)
+		k.advance(100 * time.Millisecond)
+		if a := e.OnTraffic(f); a != gnet.None {
+			t.Fatalf("action %v after replies were sent, want None", a)
+		}
+	})
 	t.Run("write", func(t *testing.T) {
 		e, f := open(t, &Server{WriteTimeout: 200 * time.Millisecond})
 		k := newClock(t, e)
@@ -665,6 +684,80 @@ func TestOnTrafficWriteSent(t *testing.T) {
 	}
 	if f.wakes != wakes {
 		t.Fatalf("%d wakes with no replies waiting", f.wakes-wakes)
+	}
+}
+
+// TestOnTrafficIdleSending checks that replies being sent count as
+// activity for IdleTimeout, alone or with WriteTimeout: every sweep wakes
+// a connection whose replies wait, to see whether some were sent, and
+// keeps it open while they are. Once they stop being sent, it closes with
+// ErrIdleTimeout, no sooner than IdleTimeout after the last were sent.
+func TestOnTrafficIdleSending(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	for _, write := range []time.Duration{0, time.Minute} {
+		e, f := open(t, &Server{IdleTimeout: idle, WriteTimeout: write})
+		c := f.ctx.(*Conn)
+		k := newClock(t, e)
+		f.outbound = 1000
+		f.receive(e, "PING\r\n")
+		// Run OnTraffic for each wake-up, as gnet would.
+		pump := func() gnet.Action {
+			for ; f.wakes > 0; f.wakes-- {
+				if a := e.OnTraffic(f); a != gnet.None {
+					return a
+				}
+			}
+			return gnet.None
+		}
+		for range 10 {
+			k.advance(100 * time.Millisecond)
+			if f.wakes == 0 {
+				t.Fatalf("write %v at %v: not woken while replies wait", write, k.now)
+			}
+			f.outbound -= 50 // the client reads some
+			if a := pump(); a != gnet.None {
+				t.Fatalf("write %v at %v: action %v, err %v while replies are sent", write, k.now, a, c.err)
+			}
+		}
+		// The client stops reading; the loop saw the last replies sent.
+		last := k.now
+		a := gnet.None
+		for a == gnet.None && k.now < last+idle+time.Second {
+			k.advance(100 * time.Millisecond)
+			a = pump()
+		}
+		if a != gnet.Close || c.err != ErrIdleTimeout {
+			t.Fatalf("write %v: action %v, err %v, want Close and ErrIdleTimeout", write, a, c.err)
+		}
+		if d := k.now - last; d < idle {
+			t.Fatalf("write %v: closed %v after the last replies were sent, want at least %v", write, d, idle)
+		}
+	}
+}
+
+// TestOnTrafficSentThenQueued checks that replies sent before the loop
+// looks are noted although the handler then queues more than were sent.
+func TestOnTrafficSentThenQueued(t *testing.T) {
+	e, f := open(t, &Server{
+		IdleTimeout: 200 * time.Millisecond,
+		Handler: func(conn *Conn, _ [][]byte) {
+			conn.WriteString("PONG")
+			// gnet queues it behind the replies waiting.
+			conn.gc.(*fakeConn).outbound += 2000
+		},
+	})
+	tm := f.ctx.(*Conn).tm
+	k := newClock(t, e)
+	f.outbound = 1000
+	f.receive(e, "PING\r\n") // 3000 wait
+	k.advance(100 * time.Millisecond)
+	if tm.sent.Load() {
+		t.Fatal("sent set with no replies sent")
+	}
+	f.outbound = 2500        // 500 sent
+	f.receive(e, "PING\r\n") // and 2000 more queued: 4500 wait
+	if f.outbound != 4500 || !tm.sent.Load() {
+		t.Fatalf("%d waiting, sent %v, want 4500 and set", f.outbound, tm.sent.Load())
 	}
 }
 

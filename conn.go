@@ -94,6 +94,17 @@ type Conn struct {
 // it first did, a loop held up by a handler first handles the reads and
 // writes that waited meanwhile, which gnet may run after the wake-up.
 //
+// Both bytes arriving and replies being sent count as activity for the
+// idle time, as in Redis's timeout. The loop sees that replies were sent
+// when fewer bytes wait than when it last looked, at the start and end of
+// OnTraffic and at the end of OnOpen. Between those looks only gnet changes
+// what waits, and it only sends: in OnTraffic the loop queues replies only
+// after check has looked, and gnet appends a reply to replies already
+// waiting without sending any; what OnOpen queues waits behind nothing,
+// and gnet sends it only after OnOpen has looked. So new replies never
+// hide some that were sent. While replies wait, every sweep
+// wakes the connection, so that the loop looks.
+//
 // OnTick reads only gc, idle, write and the atomics.
 type timer struct {
 	gc  gnet.Conn
@@ -107,9 +118,10 @@ type timer struct {
 	// waiting is set while replies wait to be sent.
 	read, sent, waiting atomic.Bool
 
-	// idleSince is a time since which nothing has arrived, and stalled, if
-	// not zero, one since which replies have been waiting with none of them
-	// sent. Only OnTick sets them, from monotime.
+	// idleSince is a time since which nothing has arrived and no replies
+	// have been sent, and stalled, if not zero, one since which replies
+	// have been waiting with none of them sent. Only OnTick sets them,
+	// from monotime.
 	idleSince, stalled atomic.Int64
 
 	// outbound is how many bytes of replies gnet had yet to send when the
@@ -143,7 +155,7 @@ func (t *timer) check(closing bool) error {
 			err = ErrWriteTimeout
 		}
 	}
-	if err == nil && t.idle > 0 && !closing && !t.read.Load() {
+	if err == nil && t.idle > 0 && !closing && !t.read.Load() && !t.sent.Load() {
 		if s := t.idleSince.Load(); s != 0 && now-s >= t.idle {
 			err = ErrIdleTimeout
 		}
@@ -184,27 +196,35 @@ func set(b *atomic.Bool) {
 // now, and reports whether the loop should look at the connection: it may
 // have been idle too long, or replies wait, which the loop looks at every
 // sweep to see whether the client is still reading them. To take in a set
-// flag, it zeroes the time, so the loop decides nothing meanwhile, clears
-// the flag and then sets the time from clock: an event before the flag is
-// cleared is older than the time, and one after it sets the flag again
-// for the next sweep, so none is lost or dated too early.
+// flag, it zeroes the times the flag restarts, so the loop decides nothing
+// meanwhile, clears the flag and then sets the times from clock: an event
+// before the flag is cleared is older than the time, and one after it sets
+// the flag again for the next sweep, so none is lost or dated too early.
 func (t *timer) sweep(now int64, clock func() int64) bool {
-	due := false
+	read := t.idle > 0 && t.read.Load()
+	sent := t.sent.Load()
+	if (read || sent) && t.idle > 0 {
+		t.idleSince.Store(0)
+	}
+	if sent {
+		if t.write > 0 {
+			t.stalled.Store(0)
+		}
+		t.sent.Store(false)
+	}
+	if read {
+		t.read.Store(false)
+	}
+	waiting := t.waiting.Load()
+	due := waiting
 	if t.idle > 0 {
-		if t.read.Load() {
-			t.idleSince.Store(0)
-			t.read.Store(false)
+		if read || sent {
 			t.idleSince.Store(clock())
 		} else if s := t.idleSince.Load(); s != 0 && now-s >= t.idle {
 			due = true
 		}
 	}
 	if t.write > 0 {
-		if t.sent.Load() {
-			t.stalled.Store(0)
-			t.sent.Store(false)
-		}
-		waiting := t.waiting.Load()
 		switch s := t.stalled.Load(); {
 		case !waiting:
 			if s != 0 {
@@ -213,7 +233,6 @@ func (t *timer) sweep(now int64, clock func() int64) bool {
 		case s == 0:
 			t.stalled.Store(clock())
 		}
-		due = due || waiting
 	}
 	return due
 }

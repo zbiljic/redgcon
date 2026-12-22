@@ -36,7 +36,8 @@ var ErrServerClosed = errors.New("redgcon: server closed")
 var ErrOutputLimit = errors.New("redgcon: output buffer limit exceeded")
 
 // ErrIdleTimeout is what [Server.Closed] receives for a connection that the
-// server closed because nothing arrived on it for [Server.IdleTimeout].
+// server closed because, for [Server.IdleTimeout], nothing arrived on it
+// and none of the replies waiting for its client were sent.
 var ErrIdleTimeout = errors.New("redgcon: idle timeout")
 
 // ErrWriteTimeout is what [Server.Closed] receives for a connection that
@@ -145,12 +146,17 @@ type Server struct {
 	// time.
 	TCPKeepAlive time.Duration
 
-	// IdleTimeout, if above zero, closes a connection from which nothing
-	// has arrived for this long, like Redis's timeout setting, except that
-	// replies being sent don't count: a client that sends nothing while it
-	// takes longer than this to read a reply is closed. A connection that
-	// is closing and waiting to send its last replies isn't idle: only
-	// WriteTimeout bounds it. Zero means never, Redis's default.
+	// IdleTimeout, if above zero, closes a connection on which nothing has
+	// happened for this long, as Redis's timeout setting does: both bytes
+	// arriving and replies being sent count, so a client that sends nothing
+	// while it takes longer than this to read a large reply stays as long
+	// as its reads let the server send more of it within this time. A
+	// client that neither sends nor reads is closed,
+	// whether or not replies wait for it. A connection that is closing and
+	// waiting to send its last replies isn't idle: only WriteTimeout bounds
+	// it. Zero means never, Redis's default. On Windows, where gnet's
+	// writes wait for the socket instead of queueing replies, only bytes
+	// arriving count.
 	IdleTimeout time.Duration
 
 	// WriteTimeout, if above zero, closes a connection that has replies
