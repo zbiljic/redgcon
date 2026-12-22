@@ -24,6 +24,13 @@ import (
 // not block: while it runs, no other connection on that loop is served.
 // Handlers run on several loops at once when [Server.Multicore] or
 // [Server.NumEventLoop] asks for more than one.
+//
+// redgcon doesn't recover panics, so a handler that panics stops the
+// process, and by default Go prints the panic and its stack to standard
+// error. An application can call [runtime/debug.SetCrashOutput] to also
+// write that report to a file. A handler that recovers its own panic keeps the
+// process running, and [Commands] still unlocks the command's keys, but a
+// value it was changing or a reply it had begun may be left half done.
 type Handler func(conn *Conn, args [][]byte)
 
 // Conn is a client connection. Its reply methods add to a buffer that the
