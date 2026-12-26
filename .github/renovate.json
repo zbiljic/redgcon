@@ -6,7 +6,7 @@
     ":separateMultipleMajorReleases"
   ],
   "schedule": ["* 0-6 * * 1"],
-  "enabledManagers": ["custom.regex", "dockerfile", "github-actions", "gomod", "mise"],
+  "enabledManagers": ["custom.regex", "dockerfile", "github-actions", "gomod", "mise", "npm"],
   "customManagers": [
     {
       "description": ["Update Go tools installed in Dockerfiles"],

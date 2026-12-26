@@ -1,0 +1,7 @@
+# The build needs the library and examples/rest; leave out the rest.
+.git
+.bin
+.cache
+docs
+examples/goredis
+**/node_modules
