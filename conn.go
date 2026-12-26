@@ -275,8 +275,14 @@ func (c *Conn) Select(index int) error {
 	return nil
 }
 
-// RemoteAddr returns the client's address.
-func (c *Conn) RemoteAddr() net.Addr { return c.gc.RemoteAddr() }
+// RemoteAddr returns the client's address, or nil for a command run with
+// [Commands.Exec], which has no client.
+func (c *Conn) RemoteAddr() net.Addr {
+	if c.gc == nil {
+		return nil
+	}
+	return c.gc.RemoteAddr()
+}
 
 // Protocol returns the protocol replies are encoded in: [resp.RESP2] until
 // [Conn.SetProtocol] changes it.
