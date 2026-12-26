@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -23,9 +24,11 @@ const (
 const (
 	errUnknownPath       = "ERR unknown path"
 	errMethod            = "ERR method not allowed, use POST"
+	errPathMethod        = "ERR method not allowed, use GET or POST"
 	errUnauthorizedReply = "WRONGPASS invalid or missing auth token"
 	errAuthFailed        = "ERR could not check the auth token"
 	errBodyTooLarge      = "ERR request body is too large"
+	errURLTooLarge       = "ERR request is too large"
 	errReadBody          = "ERR could not read the request body"
 	errEncoding          = "ERR unsupported Upstash-Encoding"
 	errResponseFormat    = "ERR unsupported Upstash-Response-Format"
@@ -52,7 +55,8 @@ type Config struct {
 	// token use [Token].
 	Auth AuthFunc
 
-	// MaxBodyBytes is the largest request body accepted. 0 means 1 MiB.
+	// MaxBodyBytes is the largest request body accepted. For a command in the
+	// path, the path and the query count too. 0 means 1 MiB.
 	MaxBodyBytes int
 
 	// MaxCommands is the most commands accepted in one pipeline. 0 means
@@ -124,9 +128,14 @@ type Request struct {
 	// Method is the HTTP method, such as "POST".
 	Method string
 
-	// Path is the URL's path below the one the Handler is mounted at: "" or
-	// "/" for one command and "/pipeline" for several.
+	// Path is the URL's path below the one the Handler is mounted at, with the
+	// escapes the client sent: "" or "/" for a command in the body, "/pipeline"
+	// for several, or a command itself, such as "/get/k".
 	Path string
+
+	// Query is the URL's query, with its escapes and without the "?". Only
+	// a command in the path uses it.
+	Query string
 
 	// Authorization, Encoding and ResponseFormat are the values of the
 	// Authorization, Upstash-Encoding and Upstash-Response-Format headers, or
@@ -147,8 +156,10 @@ type Request struct {
 //   - limit the size of a body while it reads it. Serve refuses a body over
 //     [Config.MaxBodyBytes], but by then it is in memory.
 //   - set Content-Type to application/json and Cache-Control to no-store.
-//   - set Allow to POST when the status is 405.
-//   - never log the Authorization header or the body.
+//   - set Allow when the status is 405: to POST if Path is "", "/" or
+//     "/pipeline", else to "GET, POST".
+//   - never log the Authorization header or the body. The URL of a command in
+//     the path holds keys and values too.
 //
 // Once ctx is canceled, the commands that haven't started don't run.
 //
@@ -167,32 +178,43 @@ func (h *Handler) Serve(ctx context.Context, req *Request, dst []byte) (status i
 }
 
 // ServeHTTP answers r as [Handler.Serve] does. It reads the body only after
-// the token was accepted. The Handler takes the whole of r.URL.Path as the
-// path below its mount point, so mount it with [http.StripPrefix].
+// the token was accepted. The Handler takes the whole path of r.URL as the one
+// below its mount point, so mount it with [http.StripPrefix]. Anything else
+// that changes r.URL.Path must change r.URL.RawPath in the same way, or an
+// escaped slash in an argument splits it in two.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	call, status, msg := h.begin(ctx, &Request{
 		Method:         r.Method,
-		Path:           r.URL.Path,
+		Path:           escapedPath(r.URL),
+		Query:          r.URL.RawQuery,
 		Authorization:  r.Header.Get("Authorization"),
 		Encoding:       r.Header.Get("Upstash-Encoding"),
 		ResponseFormat: r.Header.Get("Upstash-Response-Format"),
 	})
 	if status != http.StatusOK {
 		if status == http.StatusMethodNotAllowed {
-			w.Header().Set("Allow", http.MethodPost)
+			allow := "POST"
+			if call.path != "" {
+				allow = "GET, POST"
+			}
+			w.Header().Set("Allow", allow)
 		}
 		writeReply(w, status, appendError(nil, msg))
 		return
 	}
 
 	s := states.Get().(*state)
-	body := http.MaxBytesReader(w, r.Body, int64(h.maxBodyBytes))
-	if n := r.ContentLength; n > 0 && n <= int64(h.maxBodyBytes) {
-		// ReadFrom wants this much room left to see the end of the body.
-		s.body.Grow(int(n) + bytes.MinRead)
+	var err error
+	if !call.noBody {
+		body := http.MaxBytesReader(w, r.Body, int64(h.maxBodyBytes))
+		if n := r.ContentLength; n > 0 && n <= int64(h.maxBodyBytes) {
+			// ReadFrom wants this much room left to see the end of the body.
+			s.body.Grow(int(n) + bytes.MinRead)
+		}
+		_, err = s.body.ReadFrom(body)
 	}
-	if _, err := s.body.ReadFrom(body); err != nil {
+	if err != nil {
 		status, msg = http.StatusBadRequest, errReadBody
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			status, msg = http.StatusRequestEntityTooLarge, errBodyTooLarge
@@ -204,6 +226,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeReply(w, status, s.out)
 	s.release()
 	states.Put(s)
+}
+
+// escapedPath returns the path of u as the client sent it. Unlike u.EscapedPath,
+// it keeps the client's escapes when the path also has characters that should
+// have been escaped, such as the é in /get/a%2Fb/é. There, EscapedPath would
+// return the escaped slash as a plain one.
+func escapedPath(u *url.URL) string {
+	if u.RawPath != "" {
+		// Something that changed only Path has left RawPath out of date.
+		if path, err := url.PathUnescape(u.RawPath); err == nil && path == u.Path {
+			return u.RawPath
+		}
+	}
+	return u.EscapedPath()
 }
 
 func writeReply(w http.ResponseWriter, status int, reply []byte) {
@@ -241,11 +277,13 @@ func (s *state) release() {
 	}
 }
 
-// call is what a request's path, headers and token say about its body.
+// call is what everything about a request but its body says to run.
 type call struct {
-	pipeline bool
-	b64      bool
-	policy   Policy
+	pipeline    bool
+	path, query string // a command in the path, without the first slash; path is "" if there is none
+	noBody      bool   // the method gives a body no meaning
+	b64         bool
+	policy      Policy
 }
 
 // begin checks everything about req but its body. If the request can't go on,
@@ -256,9 +294,23 @@ func (h *Handler) begin(ctx context.Context, req *Request) (c call, status int, 
 	case "/pipeline":
 		c.pipeline = true
 	default:
-		return c, http.StatusNotFound, errUnknownPath
+		// Paths below /pipeline, and /multi-exec, which clients of this format
+		// send transactions to, aren't commands.
+		path, ok := strings.CutPrefix(req.Path, "/")
+		name, _, _ := strings.Cut(path, "/")
+		if s, err := url.PathUnescape(name); err == nil { //noalloc:exempt measured: only an escape allocates (TestServeNoAllocs)
+			name = s
+		}
+		if !ok || name == "pipeline" || name == "multi-exec" {
+			return c, http.StatusNotFound, errUnknownPath
+		}
+		c.path, c.query = path, req.Query
 	}
-	if req.Method != http.MethodPost {
+	c.noBody = c.path != "" && req.Method == http.MethodGet
+	if req.Method != http.MethodPost && !c.noBody {
+		if c.path != "" {
+			return c, http.StatusMethodNotAllowed, errPathMethod
+		}
 		return c, http.StatusMethodNotAllowed, errMethod
 	}
 	switch {
@@ -287,13 +339,30 @@ func (h *Handler) begin(ctx context.Context, req *Request) (c call, status int, 
 	}
 }
 
-// run runs the commands in body, which it decodes whole before the first one
-// starts, and appends the reply to dst.
+// run runs the command in the path, or those in body, which it decodes whole
+// before the first one starts, and appends the reply to dst.
 func (h *Handler) run(ctx context.Context, s *state, c call, body, dst []byte) (status int, reply []byte) {
+	if c.noBody {
+		body = nil
+	}
 	if len(body) > h.maxBodyBytes {
 		return http.StatusRequestEntityTooLarge, appendError(dst, errBodyTooLarge)
 	}
-	if err := s.cmds.decode(body, c.pipeline, h.maxCommands); err != nil {
+	if c.path != "" && len(c.path)+len(c.query)+len(body) > h.maxBodyBytes {
+		return http.StatusRequestEntityTooLarge, appendError(dst, errURLTooLarge)
+	}
+	var err error
+	switch {
+	case c.path == "":
+		err = s.cmds.decode(body, c.pipeline, h.maxCommands)
+	case len(body) == 0 && c.query != "" && !c.noBody:
+		// The body should be the argument before those in the query. An empty
+		// value must not make SET k NX store "NX".
+		err = errQueryNoBody
+	default:
+		err = s.cmds.decodeURL(c.path, c.query, body)
+	}
+	if err != nil {
 		return http.StatusBadRequest, appendError(dst, err.Error())
 	}
 	left := h.maxReplyBytes

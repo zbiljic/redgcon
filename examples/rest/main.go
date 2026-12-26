@@ -5,6 +5,7 @@
 //	REDGCON_REST_TOKEN=secret go run ./examples/rest -addr 127.0.0.1:6380 -http 127.0.0.1:8080
 //	redis-cli -p 6380 set hello world
 //	curl http://127.0.0.1:8080 -H 'Authorization: Bearer secret' -d '["GET", "hello"]'
+//	curl http://127.0.0.1:8080/get/hello -H 'Authorization: Bearer secret'
 //
 // The token in REDGCON_REST_TOKEN allows every command over HTTP. The Redis
 // port asks for none, so by default both listen only on this machine.

@@ -44,6 +44,9 @@ h, err := rest.New(rest.Config{Keyspace: ks, Auth: rest.Token(token)})
 `rest.Token` allows every command. An `AuthFunc` of your own can return a
 `Policy` that allows only some.
 
+A command can be in the path too, as in `GET /get/k`, or `POST /set/k` with the
+value as the body.
+
 Replies are JSON, with strings in base64 if the client asks for it. There are
 no transactions, and commands that need a connection, such as `SELECT` and
 `BLPOP`, are refused.

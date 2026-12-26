@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,6 +77,7 @@ func testCommands(t testing.TB) *redgcon.Commands {
 type request struct {
 	method   string // "" means POST
 	path     string
+	query    string
 	auth     string // "" means testToken, "-" no header
 	encoding string
 	format   string
@@ -84,7 +87,7 @@ type request struct {
 
 func (r request) core() *Request {
 	req := &Request{
-		Method: r.method, Path: r.path, Authorization: r.auth,
+		Method: r.method, Path: r.path, Query: r.query, Authorization: r.auth,
 		Encoding: r.encoding, ResponseFormat: r.format, Body: []byte(r.body),
 	}
 	if req.Method == "" {
@@ -106,7 +109,11 @@ func (r request) http(ctx context.Context) *http.Request {
 		body = io.MultiReader(body) // hides the length
 	}
 	req := httptest.NewRequestWithContext(ctx, c.Method, "http://test/", body)
-	req.URL.Path = c.Path
+	// As a server parses it.
+	req.URL.Path, req.URL.RawPath, req.URL.RawQuery = c.Path, "", c.Query
+	if path, err := url.PathUnescape(c.Path); err == nil {
+		req.URL.Path, req.URL.RawPath = path, c.Path
+	}
 	for name, v := range map[string]string{
 		"Authorization":           c.Authorization,
 		"Upstash-Encoding":        c.Encoding,
@@ -171,7 +178,10 @@ func (p pair) do(t testing.TB, r request) (status int, body string) {
 	}
 	want := ""
 	if status == http.StatusMethodNotAllowed {
-		want = "POST"
+		want = "GET, POST"
+		if r.path == "" || r.path == "/" || r.path == "/pipeline" {
+			want = "POST"
+		}
 	}
 	if got := rec.Header().Get("Allow"); got != want {
 		t.Errorf("%+v: Allow is %q, want %q", r, got, want)
@@ -484,12 +494,214 @@ func TestMethodsAndPaths(t *testing.T) {
 		p.want(t, request{method: m}, 405, method)
 		p.want(t, request{method: m, path: "/pipeline"}, 405, method)
 	}
-	for _, path := range []string{"/multi-exec", "/set/foo", "/pipeline/", "//", "pipeline", "/PIPELINE"} {
+	for _, m := range []string{"PUT", "DELETE", "HEAD", "OPTIONS"} {
+		p.want(t, request{method: m, path: "/set/k/v"}, 405, `{"error":"ERR method not allowed, use GET or POST"}`)
+	}
+	for _, path := range []string{"/multi-exec", "/multi-exec/x", "/pipeline/", "/pipeline/get/k", "/%70ipeline/x", "/%70ipeline", "/multi%2Dexec", "pipeline", "get/k"} {
 		p.want(t, request{path: path, body: `["GET","k"]`}, 404, unknown)
 		p.want(t, request{path: path, method: "GET", auth: "-"}, 404, unknown)
 	}
 	// The path and the method are checked before the token.
 	p.want(t, request{method: "GET", auth: "-"}, 405, method)
+}
+
+// TestCommandInPath checks the arguments that a path, a body and a query make.
+// The command args replies with those it got.
+func TestCommandInPath(t *testing.T) {
+	cmds := testCommands(t)
+	if err := cmds.Add(redgcon.Command{Name: "args", Arity: -1, Handler: func(conn *redgcon.Conn, args [][]byte) {
+		conn.WriteArray(len(args))
+		for _, a := range args {
+			conn.WriteBulk(a)
+		}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	p := newPair(t, Config{Commands: cmds})
+	const (
+		empty  = `{"error":"ERR empty argument in the path"}`
+		escape = `{"error":"ERR invalid escape in the URL"}`
+	)
+	for _, tt := range []struct {
+		req    request
+		status int
+		want   string
+	}{
+		{request{method: "GET", path: "/args"}, 200, `["args"]`},
+		{request{method: "GET", path: "/ARGS/a/b"}, 200, `["ARGS","a","b"]`},
+		{request{path: "/args/a"}, 200, `["args","a"]`},
+		{request{method: "GET", path: "/args/a%2Fb/x%20y+z/%25/%C3%A9/é/%2E%2E/a=b&c"}, 200, `["args","a/b","x y+z","%","é","é","..","a=b&c"]`},
+		{request{method: "GET", path: "/%61rgs/pipeline"}, 200, `["args","pipeline"]`},
+
+		{request{path: "/args/a", body: `["x"]`}, 200, `["args","a","[\"x\"]"]`},
+		{request{path: "/args/a", body: "b/%2F c", chunked: true}, 200, `["args","a","b/%2F c"]`},
+		{request{path: "/args/a", query: "EX=100&NX", body: "b"}, 200, `["args","a","b","EX","100","NX"]`},
+		{request{method: "GET", path: "/args/a", query: "EX=100"}, 200, `["args","a","EX","100"]`},
+		{request{method: "GET", path: "/args", query: "&b=1&a=&&=&b=x%26+y%3D=z&"}, 200, `["args","b","1","a","","","","b","x& y==z"]`},
+		{request{method: "GET", path: "/args/a", body: "ignored"}, 200, `["args","a"]`},
+
+		{request{path: "/args/a", query: "NX"}, 400, `{"error":"ERR arguments in the query of a POST without a body"}`},
+		{request{path: "/args/a", query: "&"}, 400, `{"error":"ERR arguments in the query of a POST without a body"}`},
+		{request{method: "GET", path: "//"}, 400, empty},
+		{request{method: "GET", path: "/args/"}, 400, empty},
+		{request{method: "GET", path: "/args//a"}, 400, empty},
+		{request{method: "GET", path: "/args", query: "a=%zz"}, 400, escape},
+		{request{method: "GET", path: "/args", query: "%=a"}, 400, escape},
+	} {
+		want := tt.want
+		if tt.status == 200 {
+			want = `{"result":` + want + `}`
+		}
+		p.want(t, tt.req, tt.status, want)
+	}
+	// A server refuses an invalid path itself, so only Serve can see one.
+	for _, path := range []string{"/args/%", "/args/%zz", "/args/a%2"} {
+		status, reply := p.core.Serve(t.Context(), request{method: "GET", path: path}.core(), nil)
+		if status != 400 || string(reply) != escape {
+			t.Errorf("%s: got %d %s, want 400 %s", path, status, reply, escape)
+		}
+	}
+	// Bytes that JSON can't hold.
+	for _, r := range []request{{path: "/args", body: "\xff\x00"}, {method: "GET", path: "/args/%FF%00"}, {method: "GET", path: "/args", query: "%FF%00"}} {
+		r.encoding = "base64"
+		p.want(t, r, 200, `{"result":["YXJncw==","/wA="]}`)
+	}
+}
+
+// TestCommandInPathLimit checks that the arguments in the URL count toward the
+// limit on a body, and that a GET's body, which has no meaning, isn't read.
+func TestCommandInPathLimit(t *testing.T) {
+	const tooLarge = `{"error":"ERR request is too large"}`
+	p := newPair(t, Config{MaxBodyBytes: 10}) // set/k/ is 6 bytes
+	p.want(t, request{method: "GET", path: "/set/k/1234"}, 200, `{"result":"OK"}`)
+	p.want(t, request{method: "GET", path: "/set/k/12345"}, 413, tooLarge)
+	p.want(t, request{method: "GET", path: "/set/k/1", query: "abcd"}, 413, tooLarge)
+	for _, chunked := range []bool{false, true} {
+		p.want(t, request{path: "/set/k", body: "12345", chunked: chunked}, 200, `{"result":"OK"}`)
+		p.want(t, request{path: "/set/k", body: "123456", chunked: chunked}, 413, tooLarge)
+		p.want(t, request{path: "/set/k", body: "12345678901", chunked: chunked}, 413, `{"error":"ERR request body is too large"}`)
+		p.want(t, request{method: "GET", path: "/get/k", body: "12345678901", chunked: chunked}, 200, `{"result":"12345"}`)
+	}
+
+	body := &failingBody{Reader: strings.NewReader("x")}
+	r := request{method: "GET", path: "/get/k"}.http(t.Context())
+	r.Body = body
+	rec := httptest.NewRecorder()
+	p.http.ServeHTTP(rec, r)
+	if rec.Code != 200 || body.reads != 0 {
+		t.Errorf("GET: status %d after %d reads of the body", rec.Code, body.reads)
+	}
+}
+
+// TestCommandInPathChecks checks that a command in the path passes the same
+// checks as one in a body.
+func TestCommandInPathChecks(t *testing.T) {
+	p := newPair(t, Config{Auth: func(ctx context.Context, token string) (Policy, error) {
+		if _, err := Token(testToken)(ctx, token); err != nil {
+			return nil, err
+		}
+		return func(args [][]byte) error {
+			if string(args[0]) == "incr" {
+				return errors.New("no")
+			}
+			return nil
+		}, nil
+	}})
+	for _, method := range []string{"GET", "POST"} {
+		p.want(t, request{method: method, path: "/set/k/v", auth: "-"}, 401, `{"error":"WRONGPASS invalid or missing auth token"}`)
+		p.want(t, request{method: method, path: "/set/k/v", auth: "-", query: "_token=" + testToken}, 401, `{"error":"WRONGPASS invalid or missing auth token"}`)
+		p.want(t, request{method: method, path: "/incr/k"}, 400, `{"error":"NOPERM this token has no permissions to run the 'incr' command"}`)
+		p.want(t, request{method: method, path: "/%69ncr/k"}, 400, `{"error":"NOPERM this token has no permissions to run the 'incr' command"}`)
+		p.want(t, request{method: method, path: "/Subscribe/c"}, 400, `{"error":"ERR command 'Subscribe' is not available over HTTP"}`)
+		p.want(t, request{method: method, path: "/get"}, 400, `{"error":"ERR wrong number of arguments for 'get' command"}`)
+		p.want(t, request{method: method, path: "/nope"}, 400, `{"error":"ERR unknown command 'nope', with args beginning with: "}`)
+		p.want(t, request{method: method, path: "/get/k", format: "resp2"}, 400, `{"error":"ERR unsupported Upstash-Response-Format"}`)
+		p.want(t, request{method: method, path: "/get/k"}, 200, `{"result":null}`)
+	}
+	p.want(t, request{method: "GET", path: "/set/k/v/EX/100"}, 200, `{"result":"OK"}`)
+	p.want(t, request{method: "GET", path: "/get/k"}, 200, `{"result":"v"}`)
+	p.want(t, request{path: "/set/k", query: "EX=100", body: "OK"}, 200, `{"result":"OK"}`)
+	p.want(t, request{method: "GET", path: "/get/k", encoding: "base64"}, 200, `{"result":"T0s="}`)
+}
+
+// TestCommandInPathMounted sends commands in the path to a server that has the
+// Handler below /r, with keys that a path cleaned or decoded too early would
+// change.
+func TestCommandInPathMounted(t *testing.T) {
+	h := newPair(t, Config{}).http
+	mux := http.NewServeMux()
+	mux.Handle("/r", http.StripPrefix("/r", h))
+	mux.Handle("/r/", http.StripPrefix("/r", h))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	send := func(method, path, body string) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		reply, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(reply)
+	}
+	for _, key := range []string{"k", "a/b", "a//b", "/", "..", "%2F", "é ?#&+", "r"} {
+		escaped := strings.ReplaceAll(url.PathEscape(key), ".", "%2E")
+		if got := send("POST", "/r/set/"+escaped, "value of "+key); got != `{"result":"OK"}` {
+			t.Errorf("SET %q: %s", key, got)
+		}
+		if got, want := send("GET", "/r/get/"+escaped, ""), `{"result":"value of `+key+`"}`; got != want {
+			t.Errorf("GET %q: got %s, want %s", key, got, want)
+		}
+		v, found := "", false
+		reply := h.cmds.Exec(h.ks, [][]byte{[]byte("GET"), []byte(key)}, nil)
+		if _, v, found = strings.Cut(string(reply), "\r\n"); !found || v != "value of "+key+"\r\n" {
+			t.Errorf("key %q holds %q", key, reply)
+		}
+	}
+	// Unescaped characters don't change what the escaped ones mean.
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(conn, "GET /r/set/a%%2Fé/raw HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n", testToken); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := io.ReadAll(conn); err != nil || !strings.HasSuffix(string(reply), `{"result":"OK"}`) {
+		t.Fatalf("unescaped path: %q, %v", reply, err)
+	}
+	if got := send("GET", "/r/get/a%2F%C3%A9", ""); got != `{"result":"raw"}` {
+		t.Errorf("unescaped path: the key holds %s", got)
+	}
+	// The mux redirects this to /r/set/k/, which must not store "".
+	if got, want := send("GET", "/r/set/k//", ""), `{"error":"ERR empty argument in the path"}`; got != want {
+		t.Errorf("empty segments: got %s, want %s", got, want)
+	}
+}
+
+// TestEscapedPath checks that a path which something changed after the server
+// parsed it isn't replaced by the original.
+func TestEscapedPath(t *testing.T) {
+	for _, tt := range []struct{ path, raw, want string }{
+		{"/get/k", "", "/get/k"},
+		{"/get/a b", "", "/get/a%20b"},
+		{"/get/a/b", "/get/a%2Fb", "/get/a%2Fb"},
+		{"/get/a/é", "/get/a%2Fé", "/get/a%2Fé"},
+		{"/get/k", "/r/get/a%2Fb", "/get/k"},
+	} {
+		if got := escapedPath(&url.URL{Path: tt.path, RawPath: tt.raw}); got != tt.want {
+			t.Errorf("%q, %q: got %q, want %q", tt.path, tt.raw, got, tt.want)
+		}
+	}
 }
 
 // failingBody fails after its data was read.
@@ -753,6 +965,58 @@ func FuzzServe(f *testing.F) {
 	})
 }
 
+// FuzzServePath checks that a command in the path replies in JSON and gets the
+// arguments that net/url finds.
+func FuzzServePath(f *testing.F) {
+	f.Add("/args/a%2Fb/c", "EX=1&NX", []byte("body"))
+	f.Add("/args//", "", []byte(nil))
+	f.Add("/args/%zz", "%", []byte("\xff"))
+	f.Add("/hello", "=&&a=b=c", []byte(nil))
+	f.Add("/", "", []byte(`["args"]`))
+	cmds := testCommands(f)
+	var got []string
+	if err := cmds.Add(redgcon.Command{Name: "args", Arity: -1, Handler: func(conn *redgcon.Conn, args [][]byte) {
+		for _, a := range args[1:] {
+			got = append(got, string(a))
+		}
+		conn.WriteString("OK")
+	}}); err != nil {
+		f.Fatal(err)
+	}
+	f.Fuzz(func(t *testing.T, path, query string, body []byte) {
+		got = nil
+		h, err := New(Config{Commands: cmds, Keyspace: keyspace.New(), Auth: Token("t")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, reply := h.Serve(t.Context(), &Request{Method: "POST", Path: path, Query: query, Authorization: "Bearer t", Body: body}, nil)
+		if !jsontext.Value(reply).IsValid() {
+			t.Errorf("invalid JSON: %q", reply)
+		}
+		if status != 200 && status != 400 && status != 404 {
+			t.Errorf("status %d", status)
+		}
+		rest, ok := strings.CutPrefix(path, "/args/")
+		if !ok || status != 200 {
+			return
+		}
+		var want []string
+		for s := range strings.SplitSeq(rest, "/") {
+			s, err := url.PathUnescape(s)
+			if err != nil || s == "" {
+				t.Fatalf("ran with the bad path %q", path)
+			}
+			want = append(want, s)
+		}
+		if len(body) > 0 {
+			want = append(want, string(body))
+		}
+		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+			t.Errorf("got %q, want it to start with %q", got, want)
+		}
+	})
+}
+
 // serveLoads are the requests that TestServeNoAllocs and BenchmarkServe send.
 func serveLoads() map[string]request {
 	return map[string]request{
@@ -761,6 +1025,8 @@ func serveLoads() map[string]request {
 		"pipeline-16": {path: "/pipeline", body: "[" + strings.Repeat(`["GET","k"],["SET","k","0123456789abcdef"],`, 7) + `["GET","k"],["GET","k"]]`},
 		"base64":      {encoding: "base64", body: `["GET","k"]`},
 		"escapes":     {body: `["SET","k","\u00e9\n"]`},
+		"path-get":    {method: "GET", path: "/get/k"},
+		"path-set":    {path: "/set/k", query: "EX=100", body: "0123456789abcdef"},
 	}
 }
 
@@ -808,7 +1074,7 @@ func TestServeNoAllocs(t *testing.T) {
 func BenchmarkServe(b *testing.B) {
 	loads := serveLoads()
 	loads["set-64KiB"] = request{body: `["SET","k","` + strings.Repeat("x", 64<<10) + `"]`}
-	for _, name := range []string{"get", "pipeline-16", "set-64KiB"} {
+	for _, name := range []string{"get", "path-get", "pipeline-16", "set-64KiB"} {
 		b.Run(name, func(b *testing.B) {
 			h := newPair(b, Config{}).core
 			h.cmds.Exec(h.ks, [][]byte{[]byte("SET"), []byte("k"), []byte("0123456789abcdef")}, nil)

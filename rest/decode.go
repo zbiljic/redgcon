@@ -5,15 +5,21 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"net/url"
 	"slices"
+	"strings"
 )
 
-// The errors for a body that can't be run. Their texts are sent to clients.
+// The errors for a body or a URL that can't be run. Their texts are sent to
+// clients.
 var (
 	errInvalidBody     = errors.New("ERR invalid request body")
 	errEmptyCommand    = errors.New("ERR empty command")
 	errEmptyPipeline   = errors.New("ERR empty pipeline")
 	errTooManyCommands = errors.New("ERR too many commands")
+	errEmptySegment    = errors.New("ERR empty argument in the path")
+	errInvalidEscape   = errors.New("ERR invalid escape in the URL")
+	errQueryNoBody     = errors.New("ERR arguments in the query of a POST without a body")
 )
 
 // Buffers that grew larger than this are dropped instead of being kept for
@@ -158,6 +164,63 @@ func (c *commands) decodeCommand() error {
 		end := len(c.buf)
 		c.args = append(c.args, c.buf[start:end:end]) //noalloc:exempt growth: the slice is reused by later requests
 	}
+}
+
+// decodeURL reads the command whose arguments are the segments of path, then
+// body unless it is empty, then the names and values in query. path and query
+// are as they were in the URL, with their escapes. Nothing in c refers to body
+// when it returns. An error is one of those above.
+func (c *commands) decodeURL(path, query string, body []byte) error {
+	c.args, c.ends = c.args[:0], c.ends[:0]
+	// An argument is never longer than its escaped form, so this is all buf
+	// grows.
+	c.buf = slices.Grow(c.buf[:0], len(path)+len(query)+len(body)) //noalloc:exempt growth: the buffer is reused by later requests
+	for more := true; more; {
+		// Split before decoding, so that %2F is a slash in an argument.
+		var segment string
+		segment, path, more = strings.Cut(path, "/")
+		if segment == "" {
+			return errEmptySegment
+		}
+		arg, err := url.PathUnescape(segment) //noalloc:exempt measured: only an escape allocates (TestServeNoAllocs)
+		if err != nil {
+			return errInvalidEscape
+		}
+		addArg(c, arg)
+	}
+	if len(body) > 0 {
+		addArg(c, body)
+	}
+	for query != "" {
+		var param string
+		param, query, _ = strings.Cut(query, "&")
+		if param == "" {
+			continue
+		}
+		name, value, hasValue := strings.Cut(param, "=")
+		name, err := url.QueryUnescape(name) //noalloc:exempt measured: only an escape allocates (TestServeNoAllocs)
+		if err != nil {
+			return errInvalidEscape
+		}
+		addArg(c, name)
+		if !hasValue {
+			continue // a flag, such as NX
+		}
+		if value, err = url.QueryUnescape(value); err != nil { //noalloc:exempt measured: only an escape allocates (TestServeNoAllocs)
+			return errInvalidEscape
+		}
+		addArg(c, value)
+	}
+	c.ends = append(c.ends, len(c.args)) //noalloc:exempt growth: the slice is reused by later requests
+	return nil
+}
+
+// addArg adds a copy of arg to the arguments of the command being read.
+func addArg[T string | []byte](c *commands, arg T) {
+	start := len(c.buf)
+	c.buf = append(c.buf, arg...) //noalloc:exempt growth: buf has room for every argument
+	end := len(c.buf)
+	c.args = append(c.args, c.buf[start:end:end]) //noalloc:exempt growth: the slice is reused by later requests
 }
 
 // release drops the arguments, and the buffers that are too large to keep.
